@@ -138,7 +138,7 @@ func TestCase2AChangeDelivery(t *testing.T) {
 		}
 		for name, body := range map[string]string{
 			"implement-1": `{"conclusion":"advance","summary":"implemented the fix","progress":{"progressed":true,"actions":["edit","test"]},` +
-				`"change":{"files":14,"additions":600,"deletions":20,"paths":["kernel/orders/place.go"]},"verification":"go test ./kernel/orders/... ok","evidence":["pr:o/r#7"]}`,
+				`"change":{"files":14,"additions":600,"deletions":20,"paths":["kernel/orders/place.go"]},"verification":"go test ./kernel/orders/... ok","assumptions":["the order table is unchanged"],"rollback":"revert the pull request commit","evidence":["pr:o/r#7"]}`,
 			"review-1": `{"conclusion":"again","summary":"one blocker","progress":{"progressed":true},` +
 				`"findings":[{"id":"F1","severity":"blocker","evidence":"kernel/orders/place.go:42 double charge","status":"open"},{"id":"F2","severity":"nit","status":"open"}]}`,
 			"fix-1":     `{"conclusion":"advance","summary":"fixed F1","progress":{"progressed":true},"change":{"files":1,"additions":4,"deletions":1,"paths":["kernel/orders/place.go"]}}`,
@@ -164,7 +164,7 @@ func TestCase2AChangeDelivery(t *testing.T) {
 		x = it.ID
 		f.webOK("POST", "/flows", `{"item":"`+x+`","playbook":"change-delivery"}`, 201)
 		v := f.pbFlow(x)
-		if b := v.Flow.Budget; b.MaxTurns != 20 || b.MaxAgain != 3 || b.MaxIdle != 2 || b.MaxParallel != 3 || v.Flow.Pack != "flow@1.2.0" {
+		if b := v.Flow.Budget; b.MaxTurns != 20 || b.MaxAgain != 3 || b.MaxIdle != 2 || b.MaxParallel != 3 || v.Flow.Pack != "flow@1.3.0" {
 			t.Fatalf("budget %+v pack %s", b, v.Flow.Pack)
 		}
 		f.until("the merge question", func() bool { v = f.pbFlow(x); return v.Phase == "needs_input" })
