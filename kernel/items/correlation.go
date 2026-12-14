@@ -54,6 +54,39 @@ func Correlations(tx *store.Tx, item string) ([]Correlation, error) {
 	return out, r.Err()
 }
 
+func correlationsManySQL(n int) string {
+	qs := make([]string, n)
+	for i := range qs {
+		qs[i] = "?"
+	}
+	return `SELECT item, key FROM item_correlation WHERE item IN (` + strings.Join(qs, ",") + `) ORDER BY item, domain, key`
+}
+
+// CorrelationsMany returns the correlation keys for each item id in one indexed query over item_correlation's PK.
+func CorrelationsMany(tx *store.Tx, itemIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(itemIDs))
+	if len(itemIDs) == 0 {
+		return out, nil
+	}
+	args := make([]any, len(itemIDs))
+	for i, id := range itemIDs {
+		args[i] = id
+	}
+	r, err := tx.Query(correlationsManySQL(len(itemIDs)), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	for r.Next() {
+		var id, key string
+		if err := r.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], key)
+	}
+	return out, r.Err()
+}
+
 // Correlated 返回在去重域 dedupeDomain 里登记了 key 的事项（登记时没限域的也算），按 id 排序、不重复。
 // 不同去重域登记的同名键不互相命中。
 func Correlated(tx *store.Tx, dedupeDomain, key string) ([]string, error) {
