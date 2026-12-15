@@ -48,9 +48,10 @@ func (d *Dispatcher) Steer(ctx context.Context, id, text string) error {
 	case rec.Run.State != domain.RunRunning:
 		return &SteerError{Code: SteerEnded, Detail: "run already ended as " + string(rec.Run.State)}
 	}
+	safeText := strings.ReplaceAll(text, "\x00", "")
 	argv := make([]string, len(rec.Spec.Steer))
 	for i, a := range rec.Spec.Steer {
-		argv[i] = strings.ReplaceAll(a, steerText, text)
+		argv[i] = strings.ReplaceAll(a, steerText, safeText)
 	}
 	ctx, cancel := context.WithTimeout(ctx, steerTimeout)
 	defer cancel()

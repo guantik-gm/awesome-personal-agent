@@ -72,3 +72,17 @@ func TestCloneRepo(t *testing.T) {
 		}
 	}
 }
+
+// POSIX execve rejects argv entries containing NUL bytes with EINVAL; Expand strips them so a
+// prior turn report containing \u0000 cannot permanently deadlock subsequent turns.
+func TestExpandStripsNULBytes(t *testing.T) {
+	argv := Expand(
+		[]string{"prog", "{executor_args}", "-q", "{prompt}"},
+		map[string]string{"{prompt}": "tested /\x00// payload"},
+		[]string{"--note", "a\x00b"},
+	)
+	want := []string{"prog", "--note", "ab", "-q", "tested /// payload"}
+	if !slices.Equal(argv, want) {
+		t.Fatalf("Expand() = %q, want %q", argv, want)
+	}
+}

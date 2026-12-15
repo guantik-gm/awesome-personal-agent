@@ -176,6 +176,7 @@ const ExecutorArgsMarker = "{executor_args}"
 
 // Expand 展开命令模板：vals 是占位符到取值（{prompt}、{run_dir}、{run_id}、{report_schema}），
 // extra 是执行者参数与覆盖参数，放在 {executor_args} 处，模板里没有这个位置就追加在后面。不认识的占位符在登记时已拒绝。
+// POSIX execve 禁止 argv 含 NUL 字节（\x00），展开后统一剥离，避免历史文本混入 \u0000 导致 fork/exec 报 invalid argument。
 func Expand(cmd []string, vals map[string]string, extra []string) []string {
 	pairs := make([]string, 0, 2*len(vals))
 	for k, v := range vals {
@@ -192,6 +193,11 @@ func Expand(cmd []string, vals map[string]string, extra []string) []string {
 	}
 	if !spliced {
 		out = append(out, extra...)
+	}
+	for i, a := range out {
+		if strings.ContainsRune(a, 0) {
+			out[i] = strings.ReplaceAll(a, "\x00", "")
+		}
 	}
 	return out
 }
