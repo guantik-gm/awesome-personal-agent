@@ -2,6 +2,7 @@ package flow
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/xiaohei-info/awesome-personal-agent/kernel/decisions"
@@ -12,13 +13,18 @@ import (
 	"github.com/xiaohei-info/awesome-personal-agent/kernel/store"
 )
 
-// poolProject is the Case 2A project with the implementer role played by pool (default [impl, impl2]), every executor
-// of the Agent whose card opens "Decide for me".
+// poolProject is the Case 2A project with the implementer role played by pool, one priority tier (default [impl,
+// impl2]), every executor of the Agent whose card opens "Decide for me".
 func (e *env) poolProject(pool ...string) string {
 	if len(pool) == 0 {
 		pool = []string{"impl", "impl2"}
 	}
-	for _, id := range pool {
+	return e.tierProject(pool)
+}
+
+// tierProject is the Case 2A project with the implementer role played by the priority tiers of executors.
+func (e *env) tierProject(tiers ...[]string) string {
+	for _, id := range slices.Concat(tiers...) {
 		if id != "impl" {
 			e.must(ownerID, "executor.put", map[string]any{"id": id, "kind": "external-cli"})
 		}
@@ -26,7 +32,7 @@ func (e *env) poolProject(pool ...string) string {
 	proj := e.deliveryProject()
 	e.must(ownerID, "project.automation", map[string]any{"id": proj,
 		"autonomy":      map[string]string{"merge_own": "owner", "deploy": "owner"},
-		"role_executor": map[string]any{"implementer": pool, "reviewer": "rev", "planner": "planner", "acceptor": "planner", "verifier": "rev", "deployer": "ops"}})
+		"role_executor": map[string]any{"implementer": tiers, "reviewer": "rev", "planner": "planner", "acceptor": "planner", "verifier": "rev", "deployer": "ops"}})
 	return proj
 }
 
@@ -96,6 +102,56 @@ func TestRolePoolPicksTheLeastLoadedAvailableExecutor(t *testing.T) {
 	}
 }
 
+// Priority tiers (§7.3): within a tier the turn goes to the available executor with the fewest runs in flight; a lower
+// tier takes it only when no executor of a higher tier can, however busy the higher tier is.
+func TestRolePoolTiers(t *testing.T) {
+	for name, c := range map[string]struct {
+		load map[string]int
+		down []string
+		want string
+	}{
+		"idle pool takes the first":              {want: "impl"},
+		"balanced within the tier":               {load: map[string]int{"impl": 1}, want: "impl2"},
+		"a busy tier does not spill to the next": {load: map[string]int{"impl": 1, "impl2": 1}, want: "impl"},
+		"the next tier when none above can":      {load: map[string]int{"fb": 5}, down: []string{"impl", "impl2"}, want: "fb"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			proj := e.tierProject([]string{"impl", "impl2"}, []string{"fb"})
+			for ex, n := range c.load {
+				e.busy(ex, n)
+			}
+			e.sp.down = map[string]bool{}
+			for _, ex := range c.down {
+				e.sp.down[ex] = true
+			}
+			x := e.projectItem(proj, "x")
+			e.startPlaybook(x, "change-delivery")
+			if got := e.current(x); got.Executor != c.want {
+				t.Fatalf("turn %+v, want executor %s", got, c.want)
+			}
+		})
+	}
+}
+
+// Failover goes down the tiers in order, a busy primary still taking the first turn: impl, then fb1, then fb2, then
+// the flow is handed back.
+func TestRolePoolTierFailover(t *testing.T) {
+	e := setup(t)
+	x := e.projectItem(e.tierProject([]string{"impl"}, []string{"fb1"}, []string{"fb2"}), "x")
+	e.busy("impl", 2)
+	e.startPlaybook(x, "change-delivery")
+	e.endRun(x, OutcomeFailed)
+	e.endRun(x, OutcomeFailed)
+	e.endRun(x, OutcomeFailed)
+	if got := fmt.Sprint(e.startedOn()); got != "[impl fb1 fb2]" {
+		t.Fatalf("turns started on %s, want [impl fb1 fb2]", got)
+	}
+	if it := e.item(x); it.Ask == nil || it.Ask.Code != domain.AskFlowRunFailed {
+		t.Fatalf("every executor failed but the flow was not handed back: %s %+v", it.Phase, it.Ask)
+	}
+}
+
 // A role mapped nowhere in the project takes the global pool, still within the project's allowed executors.
 func TestRolePoolGlobalFallbackKeepsAllowedExecutors(t *testing.T) {
 	e := setup(t)
@@ -106,7 +162,7 @@ func TestRolePoolGlobalFallbackKeepsAllowedExecutors(t *testing.T) {
 	e.must(ownerID, "project.allowed_executors.set", map[string]any{"id": proj, "executors": []string{"impl2", "rev", "planner", "ops", "main"}})
 	e.update(func(tx *store.Tx) error {
 		_, err := policy.Update(tx, ownerID.Actor, "test", func(p *policy.Policy) error {
-			p.RoleExecutor = map[string]domain.ExecutorPool{"implementer": {"impl", "impl2"}}
+			p.RoleExecutor = map[string]domain.ExecutorPool{"implementer": {{"impl", "impl2"}}}
 			return nil
 		})
 		return err

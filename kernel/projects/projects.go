@@ -424,7 +424,7 @@ func automationObject(tx *store.Tx, id string, roles map[string]domain.ExecutorP
 	}
 	o := authz.Object{ID: id}
 	for _, pool := range roles {
-		for _, e := range pool.Normalized() {
+		for _, e := range pool.Normalized().Executors() {
 			if e != "" && !slices.Contains(o.Followers, e) {
 				o.Followers = append(o.Followers, e)
 			}

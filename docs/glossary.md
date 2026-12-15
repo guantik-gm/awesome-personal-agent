@@ -172,7 +172,8 @@ Source of truth for wording: the Web UI's English copy (`web/src/app/vocab.ts` e
 | 补交回合 | supplementary turn | `supplement: true`; started once when a turn ended without a result |
 | 协调者 | coordinator | the executor that drives a coordinator flow |
 | 角色 / 角色映射 | role / role mapping | `role_executor`, global with project overrides |
-| 执行者池 | executor pool | the ordered executors of one role in `role_executor`; each turn goes to the available one with the fewest runs in flight |
+| 执行者池 | executor pool | the executors of one role in `role_executor`, in priority tiers; each turn goes to the first tier with an available executor, within it to the one with the fewest runs in flight |
+| 档 / 备用档 | priority tier / fallback tier | one level of an executor pool; a lower tier takes turns only when no executor above can, or by failover |
 | 跨机回合 | cross-host turn | a playbook step turn on an executor not on the APA host: no key, the flow's material in the start prompt, the turn result returned on stdout and reported by the kernel |
 | 门禁 | gate | `small_change`, `findings_clear`, `has_verification`, `has_assumptions`, `has_rollback`, `fact_seen:<type>` |
 | 世代 | generation | `state.gen`; new subject version, owner's answer, changed completion criterion |

@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/xiaohei-info/awesome-personal-agent/kernel/agents/direct"
 	"github.com/xiaohei-info/awesome-personal-agent/kernel/outcall/proc"
 	"net/http"
@@ -212,15 +213,22 @@ func TestExecutorRolesAndRetiredAgentSections(t *testing.T) {
 	put(`{"role_executor":{"Reviewer":"host"}}`, 400)
 	put(`{"role_executor":{"reviewer-light":"host"}}`, 400)
 	put(`{"role_executor":{"reviewer_light":" host "}}`, 200)
-	if version, pol = e.current(); version != 3 || !slices.Equal(pol.RoleExecutor["reviewer_light"], domain.ExecutorPool{"host"}) {
+	if version, pol = e.current(); version != 3 || !slices.EqualFunc(pol.RoleExecutor["reviewer_light"], domain.ExecutorPool{{"host"}}, slices.Equal[[]string]) {
 		t.Fatalf("role_executor: v%d %+v", version, pol.RoleExecutor)
 	}
 	// A role takes an ordered pool too; an empty or repeated executor is refused.
 	put(`{"role_executor":{"implementer":["a",""]}}`, 400)
 	put(`{"role_executor":{"implementer":["a"," a"]}}`, 400)
 	put(`{"role_executor":{"implementer":[" a ","b"]}}`, 200)
-	if version, pol = e.current(); version != 4 || !slices.Equal(pol.RoleExecutor["implementer"], domain.ExecutorPool{"a", "b"}) {
+	if version, pol = e.current(); version != 4 || !slices.EqualFunc(pol.RoleExecutor["implementer"], domain.ExecutorPool{{"a", "b"}}, slices.Equal[[]string]) {
 		t.Fatalf("role_executor pool: v%d %+v", version, pol.RoleExecutor)
+	}
+	// Priority tiers: no empty tier, and an executor in one tier only.
+	put(`{"role_executor":{"implementer":[["a"],[]]}}`, 400)
+	put(`{"role_executor":{"implementer":[["a","b"],"a"]}}`, 400)
+	put(`{"role_executor":{"implementer":[["a","b"],"c"]}}`, 200)
+	if version, pol = e.current(); version != 5 || fmt.Sprint(pol.RoleExecutor["implementer"]) != "[[a b] [c]]" {
+		t.Fatalf("role_executor tiers: v%d %+v", version, pol.RoleExecutor)
 	}
 }
 

@@ -187,7 +187,7 @@ func RolePool(pol policy.Policy, p *domain.Project, role, defaultRunner string) 
 	if e == "" {
 		return nil
 	}
-	return domain.ExecutorPool{e}
+	return domain.ExecutorPool{{e}}
 }
 
 // roleFacts chooses the executor of each role under each runner its turn steps run with (Facts.Roles, Facts.Pools;
@@ -195,8 +195,9 @@ func RolePool(pol policy.Policy, p *domain.Project, role, defaultRunner string) 
 // owner's "change the executor") or whose pool has one executor is not balanced. Otherwise the executors that cannot take
 // a turn of that runner now (Starter.TurnRefusal, the check StartTurn makes: not listed, not launchable, disabled, not
 // allowed in the project, no checkout or repository where it would run; an executor on another host takes task turns
-// only, in cross-host mode) are passed over, and the rest are ordered by their runs in flight, fewest first, then by
-// their place in the pool. Facts.Closed marks those whose permission card does not open "Decide for me" for the flow's
+// only, in cross-host mode) are passed over, and the rest are ordered by their priority tier, then within a tier by
+// their runs in flight, fewest first, then by their place in the tier: a lower tier is chosen only when no executor of
+// a higher one can take the turn, or by failover. Facts.Closed marks those whose permission card does not open "Decide for me" for the flow's
 // project now.
 func (s *Service) roleFacts(tx *store.Tx, it domain.Item, sp Spec, pol policy.Policy, proj *domain.Project, f *Facts) error {
 	f.Roles, f.Pools, f.Closed = map[RoleRun]string{}, nil, nil
@@ -214,32 +215,37 @@ func (s *Service) roleFacts(tx *store.Tx, it domain.Item, sp Spec, pol policy.Po
 		}
 		for _, runner := range runners {
 			rr := RoleRun{role, runner}
-			if len(pool) > 0 {
-				f.Roles[rr] = pool[0]
+			all := pool.Executors()
+			if len(all) > 0 {
+				f.Roles[rr] = all[0]
 			}
-			if len(pool) < 2 || sp.RoleExecutor[role] != "" {
+			if len(all) < 2 || sp.RoleExecutor[role] != "" {
 				continue
 			}
 			var avail []string
-			for _, e := range pool {
-				refused, err := s.o.Starter.TurnRefusal(tx, pol, e, runner, sp.Launch.CwdMode, proj)
-				if err != nil {
-					return err
+			for _, tier := range pool {
+				var in []string
+				for _, e := range tier {
+					refused, err := s.o.Starter.TurnRefusal(tx, pol, e, runner, sp.Launch.CwdMode, proj)
+					if err != nil {
+						return err
+					}
+					if refused == nil {
+						in = append(in, e)
+					}
 				}
-				if refused == nil {
-					avail = append(avail, e)
+				if len(in) > 1 && load == nil {
+					var err error
+					if load, err = executors.InFlight(tx); err != nil {
+						return err
+					}
 				}
+				slices.SortStableFunc(in, func(a, b string) int { return load[a] - load[b] })
+				avail = append(avail, in...)
 			}
 			if len(avail) == 0 {
 				continue
 			}
-			if load == nil {
-				var err error
-				if load, err = executors.InFlight(tx); err != nil {
-					return err
-				}
-			}
-			slices.SortStableFunc(avail, func(a, b string) int { return load[a] - load[b] })
 			f.Roles[rr] = avail[0]
 			if f.Pools == nil {
 				f.Pools = map[RoleRun][]string{}
