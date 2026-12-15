@@ -503,11 +503,11 @@ type Facts struct {
 	// Playbook flows.
 	// Roles maps each role of the playbook, under each runner its turn steps run with (RoleRun), to the executor chosen
 	// for it now: from the project's pool, else the global pool, else the role's default runner (RolePool), the
-	// available executor with the fewest runs in flight, the earlier one in the pool on a tie; the pool's first executor
-	// when none is available (its start is then refused).
+	// available executor of the highest priority tier that has one, within it the one with the fewest runs in flight,
+	// the earlier one on a tie; the pool's first executor when none is available (its start is then refused).
 	Roles map[RoleRun]string
 	// Pools are, for roles whose pool has more than one executor, the available executors under each runner in the
-	// order they are chosen: a turn that failed is started again on the first of them it has not failed on (failover).
+	// order they are chosen (tier by tier, each tier by runs in flight): a turn that failed is started again on the first of them it has not failed on (failover).
 	Pools map[RoleRun][]string
 	// Closed are the executors of Pools whose permission card does not open "Decide for me" for the flow's project now:
 	// an automatic grant does not hold for a turn of theirs (§7.2).

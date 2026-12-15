@@ -339,7 +339,7 @@ type Policy struct {
 	// MainSessionID 是主 Agent 平时对话的会话：主 Agent 的钥匙发来的请求没带会话时按它归属（§13.6）；空表示没填。
 	MainSessionID string            `json:"main_session_id,omitempty"`
 	RuleExecutor  map[string]string `json:"rule_executor,omitempty"`
-	// RoleExecutor maps playbook roles to executor pools (§6.17, W29): an executor id or an ordered list of them. A
+	// RoleExecutor maps playbook roles to executor pools (§6.17, W29): an executor id, a list of them, or priority tiers. A
 	// project's role_executor overrides it, and a role mapped nowhere takes its default_runner (task: the everyday
 	// executor, main_session: the main executor).
 	RoleExecutor map[string]domain.ExecutorPool `json:"role_executor,omitempty"`

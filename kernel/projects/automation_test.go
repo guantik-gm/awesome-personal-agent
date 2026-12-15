@@ -40,7 +40,7 @@ func TestAutomationDraftTakesEffectOnlyWhenTheOwnerConfirms(t *testing.T) {
 	}
 	d := p.AutomationDraft
 	if d == nil || d.ID != second || first == second || d.By != "dlg" || d.Reason != "match the release flow" ||
-		!slices.Equal(d.RoleExecutor["implementer"], domain.ExecutorPool{"exe-a", "exe-b"}) || d.Autonomy["deploy"] != "owner" || d.ReleaseTrain.QuietMin != 45 || d.At.IsZero() {
+		!slices.EqualFunc(d.RoleExecutor["implementer"], domain.ExecutorPool{{"exe-a", "exe-b"}}, slices.Equal[[]string]) || d.Autonomy["deploy"] != "owner" || d.ReleaseTrain.QuietMin != 45 || d.At.IsZero() {
 		t.Fatalf("the newer draft does not replace the older one: %+v", d)
 	}
 
@@ -61,7 +61,7 @@ func TestAutomationDraftTakesEffectOnlyWhenTheOwnerConfirms(t *testing.T) {
 	e.must(t, owner, "project.automation", map[string]any{"id": id, "draft": second, "autonomy": map[string]string{"merge_own": "auto"},
 		"role_executor": map[string]string{"implementer": "exe-a"}})
 	p = e.get(t, id)
-	if p.AutomationDraft != nil || p.Autonomy["merge_own"] != "auto" || len(p.Autonomy) != 1 || !slices.Equal(p.RoleExecutor["implementer"], domain.ExecutorPool{"exe-a"}) || p.ReleaseTrain != nil {
+	if p.AutomationDraft != nil || p.Autonomy["merge_own"] != "auto" || len(p.Autonomy) != 1 || !slices.EqualFunc(p.RoleExecutor["implementer"], domain.ExecutorPool{{"exe-a"}}, slices.Equal[[]string]) || p.ReleaseTrain != nil {
 		t.Fatalf("confirmed settings: %+v", p)
 	}
 	ev := e.events(t)
