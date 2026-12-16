@@ -124,7 +124,7 @@ wakeMode: thread
 wakeThreadId: <main thread ID>     # placeholder "<主会话线程ID>" until you replace it
 ```
 
-The settings apply without restarting Alma, but the poller starts only if Alma's key file (step 1) was there when the plugin loaded. By default all reminders go to the configured `wakeMode` (`wakeThreadId` or `inbound`). Enable `routeDelegationToOrigin: true` to send delegation completion reminders carrying `origin_session` back to their originating thread first (`POST /api/threads/<origin_session>/send`), falling back to the configured wake route with a warning if unavailable. A wake turn needs no extra credential: its text names the run and the item, and the turn writes back with Alma's own key; the run ends when the item leaves `open`.
+The settings apply without restarting Alma, but the poller starts only if Alma's key file (step 1) was there when the plugin loaded. By default all reminders go to the configured `wakeMode` (`wakeThreadId` or `inbound`). When a notification category is configured in APA settings to prefer the originating chat, claimed deliveries carry `origin_session` and the poller sends to `POST /api/threads/<origin_session>/send` first, falling back to the configured wake route with a warning if that thread is gone (404/410) or invalid. A wake turn needs no extra credential: its text names the run and the item, and the turn writes back with Alma's own key; the run ends when the item leaves `open`.
 
 ### Daily review export
 
@@ -192,6 +192,7 @@ The Hermes plugins' tools plus `apa_declare_headless` (35), with the same names,
 | `apa_executors` | `executors` | read | yes |
 | `apa_propose` | `propose` | write | yes |
 | `apa_ask` | `ask` | write | yes |
+| `apa_flow_start` | `flow start` | write | yes |
 | `apa_flow_show` | `flow show` | read | yes |
 | `apa_flow_permit` | `flow permit` | write | yes |
 | `apa_flow_report` | `flow report <turn> --file -` (result on stdin) | write | yes |

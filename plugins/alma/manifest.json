@@ -206,6 +206,11 @@
         "description": "Attach a source event to an existing open item."
       },
       {
+        "id": "apa_flow_start",
+        "name": "Start Flow",
+        "description": "Start a playbook or coordinator flow on an item."
+      },
+      {
         "id": "apa_flow_report",
         "name": "Report Flow Turn",
         "description": "Report the result of a flow turn (required at the end of every turn)."
@@ -259,11 +264,6 @@
           "type": "string",
           "default": "<主会话线程ID>",
           "description": "Thread ID of Alma's main conversation, used when wakeMode is thread. Replace the placeholder."
-        },
-        "routeDelegationToOrigin": {
-          "type": "boolean",
-          "default": false,
-          "description": "Route delegation completion reminders carrying origin_session back to the originating Alma thread first, falling back to the configured wake route if unavailable. Off by default (all reminders go to wakeThreadId / inbound)."
         },
         "preferDelegate": {
           "type": "boolean",
