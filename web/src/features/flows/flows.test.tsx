@@ -422,4 +422,31 @@ describe("流程总览与详情页（#706）", () => {
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "操作与状态" })).toBeNull();
   });
+
+  it("renders status badge, duration, and fallback hint for dropped turns without summary", async () => {
+    const view = makeDetailView();
+    view.turns = [
+      {
+        id: "t_plan_dropped",
+        no: 1,
+        gen: 1,
+        step: "plan",
+        executor: "worker-a",
+        phase: "dropped",
+        created_at: "2026-04-01T08:00:00Z",
+        updated_at: "2026-04-01T08:02:00Z",
+      },
+      ...view.turns,
+    ];
+    const flowsRef = { list: makeSummaryList() };
+    const detailRef = { view };
+    const srv = fakeServer(flowsRef, detailRef);
+
+    mount("/flows/flw_multi", srv.impl);
+    await screen.findByRole("heading", { level: 1, name: "Flow 总览与详情页多单元交付" });
+
+    expect(screen.getByText("未完成")).toBeInTheDocument();
+    expect(screen.getByText("这一轮未完成（如运行出错或已切换执行者重跑）")).toBeInTheDocument();
+    expect(screen.getByText(/2 分钟/)).toBeInTheDocument();
+  });
 });

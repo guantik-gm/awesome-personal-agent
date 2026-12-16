@@ -388,7 +388,7 @@ function TimelineNode({
     const tv = entry.turn;
     const stepName = t.steps[entry.stepId] ?? entry.stepId;
     const tone = entry.isCurrent ? (hasAlert ? "current" : "current-ok") : tv.phase === "done" ? "ok" : "";
-    const duration = tv.updated_at && tv.created_at && tv.phase === "done"
+    const duration = tv.updated_at && tv.created_at && (tv.phase === "done" || tv.phase === "dropped")
       ? elapsed(tv.created_at, Date.parse(tv.updated_at), lang)
       : entry.isCurrent
         ? t.ranFor(elapsed(tv.created_at, now, lang))
@@ -406,11 +406,18 @@ function TimelineNode({
             {tv.executor && <span className="sub">· {executorName(tv.executor)}</span>}
             {duration && <span className="sub">· {duration}</span>}
             {tv.older && <span className="badge plain">{t.earlierRound}</span>}
+            {tv.phase === "dropped" && <span className="badge plain">{t.turnDroppedBadge}</span>}
           </div>
-          <div className={"flow-card-box" + (tv.older ? " older" : "")}>
+          <div className={"flow-card-box" + (tv.older || tv.phase === "dropped" ? " older" : "")}>
             <div>
               {tv.conclusion && <b>{t.conclusion[tv.conclusion] ?? tv.conclusion}：</b>}
-              {tv.summary ? <LongText source={tv.summary} lines={3} /> : <span className="sub">{tv.phase === "open" ? t.expandRunning : ""}</span>}
+              {tv.summary ? (
+                <LongText source={tv.summary} lines={3} />
+              ) : (
+                <span className="sub">
+                  {tv.phase === "open" ? t.expandRunning : tv.phase === "dropped" ? t.turnDroppedHint : ""}
+                </span>
+              )}
             </div>
             {((tv.assumptions?.length ?? 0) > 0 || tv.rollback || tv.verification || (tv.evidence?.length ?? 0) > 0) && (
               <div className="flow-note-row">

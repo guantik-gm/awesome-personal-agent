@@ -155,6 +155,8 @@ const zh = {
   verifiedTag: "验证记录 ✓",
   evidenceBtn: (n: number) => `证据 ${n} 条`,
   earlierRound: "早前记录",
+  turnDroppedBadge: "未完成",
+  turnDroppedHint: "这一轮未完成（如运行出错或已切换执行者重跑）",
   historyRound: "历史记录",
   noTurns: "还没有回合，马上拉起第一回合",
   conclusion: {
@@ -386,6 +388,8 @@ const en: typeof zh = {
   verifiedTag: "Verified ✓",
   evidenceBtn: (n: number) => `${n} evidence`,
   earlierRound: "Earlier round",
+  turnDroppedBadge: "Dropped",
+  turnDroppedHint: "This turn did not finish (e.g., failed or switched to another executor).",
   historyRound: "History",
   noTurns: "No turns yet; starting shortly",
   conclusion: {
