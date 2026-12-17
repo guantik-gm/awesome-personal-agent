@@ -344,7 +344,7 @@ func (d *decider) pbReported(t *Turn, res *Result) {
 			d.rework(t.Step, []string{FindingUnitsInvalid + ": " + why})
 			return
 		}
-		st.Planned, st.PlannedBy = plannedUnits(res.Units, t.ID), t.Step
+		st.Planned, st.PlannedBy, st.PlanTurn = plannedUnits(res.Units), t.Step, t.ID
 	}
 	switch res.Conclusion {
 	case ResAdvance:
@@ -607,7 +607,7 @@ func (d *decider) expand(step packs.Step) {
 	}
 	st.Units = make([]UnitState, len(units))
 	for i, u := range units {
-		st.Units[i] = UnitState{ID: u.ID, Title: u.Title, Brief: u.Brief, Deps: u.Deps, State: UnitPending}
+		st.Units[i] = UnitState{ID: u.ID, Title: u.Title, Deps: u.Deps, State: UnitPending}
 	}
 	st.Planned, st.PlannedBy = nil, ""
 	d.setWait(&WaitState{Kind: WaitUnits, Since: d.in.Now, Ref: step.ID})
@@ -615,29 +615,18 @@ func (d *decider) expand(step packs.Step) {
 }
 
 // Bounds of planned units kept in the flow's state, so spec.flow stays within MaxSpecBytes whatever a planning turn
-// reports (§7.3): ids and dependencies are checked (checkUnits), titles and briefs share one budget of JSON-encoded
-// bytes split evenly between the units. A longer brief is cut and points to the planning turn, whose result keeps the
-// whole plan; the unit item gets the brief that was kept.
+// reports (§7.3): ids and dependencies are checked (checkUnits), each title is cut to unitTitleBytes of JSON-encoded
+// text. Briefs are not kept: the planning turn's result holds them whole and each unit item gets its own (startUnit).
 const (
 	maxUnitIDBytes    = 64
 	maxUnitGraphBytes = 2 << 10 // all unit ids and dependencies
-	unitTextBytes     = 5 << 10 // all unit titles and briefs
 	unitTitleBytes    = 240
 )
 
-func plannedUnits(us []Unit, turn string) []Unit {
-	per := unitTextBytes / len(us)
-	more := domain.T("（完整计划见 apa item show ", " (the whole plan: apa item show ") + turn + domain.T("）", ")")
+func plannedUnits(us []Unit) []Unit {
 	out := make([]Unit, len(us))
 	for i, u := range us {
-		u.Title = clipJSON(strings.TrimSpace(u.Title), min(unitTitleBytes, per/2))
-		room := per - jsonLen(u.Title)
-		if b := strings.TrimSpace(u.Brief); jsonLen(b) > room {
-			u.Brief = clipJSON(b, max(room-jsonLen(more), 0)) + more
-		} else {
-			u.Brief = b
-		}
-		out[i] = u
+		out[i] = Unit{ID: u.ID, Title: clipJSON(strings.TrimSpace(u.Title), unitTitleBytes), Deps: u.Deps}
 	}
 	return out
 }

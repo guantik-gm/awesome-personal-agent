@@ -31,7 +31,8 @@ const (
 	StepPromptRemote  = "step-turn-remote"
 )
 
-// flowRunes is how much of the flow item's body a cross-host turn carries (it cannot run apa item show).
+// flowRunes is how much of a flow item's body a cross-host turn carries (it cannot run apa item show). A unit's body is
+// its task description and goes whole (flowMaterial).
 const flowRunes = 6000
 
 // Brief budgets (characters): child outcomes, attached messages. An outcome that does not fit whole is left for the
@@ -344,14 +345,15 @@ func (s *Service) prompt(flow, turn domain.Item, sp Spec, t *Turn) (local, remot
 	local = r.Replace(body)
 	if w, ok := pk.Prompts[StepPromptRemote]; ok && sp.Driver == DriverPlaybook {
 		remote = strings.TrimRight(r.Replace(w.Body), "\n") + domain.T("\n----- 回合协议 -----\n", "\n----- Turn protocol -----\n") + strings.TrimRight(local, "\n") +
-			domain.T("\n----- 回合协议结束 -----\n\n", "\n----- end of turn protocol -----\n\n") + flowMaterial(flow)
+			domain.T("\n----- 回合协议结束 -----\n\n", "\n----- end of turn protocol -----\n\n") + flowMaterial(flow, sp)
 	}
 	return local, remote, nil
 }
 
-// flowMaterial is the flow item as a cross-host turn reads it instead of apa item show: its title, summary and body
-// (at most flowRunes characters, marked where cut; the ledger is not touched), in the material shell (§14.10).
-func flowMaterial(flow domain.Item) string {
+// flowMaterial is the flow item as a cross-host turn reads it instead of apa item show: its title, summary and body, in
+// the material shell (§14.10). The body is cut at flowRunes characters and marked where cut (the ledger is not touched),
+// except a unit's, which is the unit's whole brief (bounded by the planning turn's result) and goes whole.
+func flowMaterial(flow domain.Item, sp Spec) string {
 	shell := inject.Wrap(inject.TagChildItem, domain.T("流程事项资料", "flow item material"))
 	var b strings.Builder
 	b.WriteString(shell.Open + "\n" + shell.Truth + domain.T("\n流程事项：", "\nFlow item: ") + flow.ID + " " + oneLine(flow.Title) + "\n")
@@ -359,7 +361,7 @@ func flowMaterial(flow domain.Item) string {
 		b.WriteString(domain.T("摘要：", "Summary: ") + inject.Defuse(flow.Summary) + "\n")
 	}
 	if body := strings.TrimSpace(flow.Body); body != "" {
-		if r := []rune(body); len(r) > flowRunes {
+		if r := []rune(body); len(r) > flowRunes && sp.Origin != OriginUnit {
 			body = string(r[:flowRunes]) + domain.T("…［已截断］", "…[cut]") +
 				fmt.Sprintf(domain.T("\n（正文超过 %d 字已截断；全文在 APA 的事项 %s，缺的部分影响这一回合时在 summary 里写明缺什么。）", "\n(The body was cut at %d characters; the full text is in APA item %s. If what is missing matters for this turn, say in summary what is missing.)"), flowRunes, flow.ID)
 		}

@@ -182,7 +182,6 @@ export interface FailoverView {
 export interface UnitView {
   id: string;
   title: string;
-  brief?: string;
   deps?: string[];
   item?: string;
   state: string;

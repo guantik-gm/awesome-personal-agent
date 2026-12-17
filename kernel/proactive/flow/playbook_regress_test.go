@@ -191,33 +191,58 @@ func TestPlaybookRetryKeepsRoleAndRunner(t *testing.T) {
 	}
 }
 
-// M2: 20 planned units with long titles and briefs in Chinese keep spec.flow within its limit; the units start, and a
-// cut brief points to the planning turn.
-func TestPlanUnitsLongChineseWithinSpecLimit(t *testing.T) {
-	e, proj := deliveryEnv(t)
-	y := e.projectItem(proj, "orders v3")
-	e.startPlaybook(y, "plan-units")
-	us := make([]Unit, MaxUnits)
-	for i := range us {
-		us[i] = Unit{ID: fmt.Sprintf("u%02d", i), Title: strings.Repeat("订单结算模块重构", 12), Brief: strings.Repeat("把结算拆成独立步骤并补齐对账与回滚的测试。", 30)}
-		if i > 0 {
-			us[i].Deps = []string{us[i-1].ID}
+// M2: 20 planned units with long titles and long briefs in Chinese: spec.flow stays within its limit and does not grow
+// with the briefs, and each unit item's body is its whole brief, whatever the other units planned.
+func TestPlanUnitsLongBriefsWhole(t *testing.T) {
+	plan := func(brief string) (Spec, []string, []string) {
+		e, proj := deliveryEnv(t)
+		y := e.projectItem(proj, "orders v3")
+		e.startPlaybook(y, "plan-units")
+		us := make([]Unit, MaxUnits)
+		briefs := make([]string, MaxUnits)
+		for i := range us {
+			briefs[i] = fmt.Sprintf("%02d：", i) + brief
+			us[i] = Unit{ID: fmt.Sprintf("u%02d", i), Title: strings.Repeat("订单结算模块重构", 12), Brief: briefs[i]}
+		}
+		e.play(y, "plan", Result{Conclusion: ResAdvance, Units: us})
+		it, sp := e.item(y), e.spec(y)
+		if st := sp.State; it.Phase != domain.PhaseWaiting || st.Wait == nil || st.Wait.Kind != WaitUnits || len(st.Units) != MaxUnits {
+			t.Fatalf("units did not start: %s %+v", it.Phase, st.Wait)
+		}
+		var raw struct {
+			Flow json.RawMessage `json:"flow"`
+		}
+		if err := json.Unmarshal(it.Spec, &raw); err != nil || len(raw.Flow) > MaxSpecBytes {
+			t.Fatalf("spec.flow is %d bytes (%v)", len(raw.Flow), err)
+		}
+		var bodies []string
+		for _, u := range sp.State.Units {
+			if u.Item != "" {
+				bodies = append(bodies, e.item(u.Item).Body)
+			}
+		}
+		return sp, briefs, bodies
+	}
+	long := strings.Repeat("把结算拆成独立步骤并补齐对账与回滚的测试。", 40) // ~2.5 KB each, ~50 KB in all
+	sp, briefs, bodies := plan(long)
+	if len(bodies) == 0 {
+		t.Fatal("no unit started")
+	}
+	for i, b := range bodies {
+		if b != briefs[i] {
+			t.Errorf("unit %d body is not its whole brief (%d of %d bytes)", i, len(b), len(briefs[i]))
 		}
 	}
-	plan := e.play(y, "plan", Result{Conclusion: ResAdvance, Units: us})
-	it := e.item(y)
-	st := e.spec(y).State
-	if it.Phase != domain.PhaseWaiting || st.Wait == nil || st.Wait.Kind != WaitUnits || len(st.Units) != MaxUnits {
-		t.Fatalf("units did not start: %s %+v", it.Phase, st.Wait)
+	short, _, _ := plan("短")
+	units := func(s Spec) string {
+		for i := range s.State.Units {
+			s.State.Units[i].Item = "" // item ids differ between the two flows
+		}
+		b, _ := json.Marshal(s.State.Units)
+		return string(b)
 	}
-	var raw struct {
-		Flow json.RawMessage `json:"flow"`
-	}
-	if err := json.Unmarshal(it.Spec, &raw); err != nil || len(raw.Flow) > MaxSpecBytes {
-		t.Fatalf("spec.flow is %d bytes (%v)", len(raw.Flow), err)
-	}
-	if b := e.item(st.Units[0].Item).Body; !strings.Contains(b, plan.ID) {
-		t.Errorf("a cut unit brief does not point to the planning turn %s:\n%s", plan.ID, b)
+	if a, b := units(sp), units(short); a != b {
+		t.Errorf("the units in spec.flow change with the briefs:\n%s\n%s", a, b)
 	}
 }
 

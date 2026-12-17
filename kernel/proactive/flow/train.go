@@ -110,9 +110,12 @@ func (s *Service) startUnit(c *command.Ctx, flow domain.Item, sp *Spec, a Action
 	child.Origin, child.ParentFlow, child.Unit = OriginUnit, flow.ID, u.ID
 	child.Autonomy = sp.Autonomy
 	child.RoleExecutor = sp.RoleExecutor
-	title, body := u.Title, u.Brief
-	if step.Kind() == packs.StepKindSubflow {
-		title, body = flow.Title, flow.Body
+	title, body := flow.Title, flow.Body
+	if step.Kind() != packs.StepKindSubflow {
+		title = u.Title
+		if body, err = plannedBrief(c.Tx, st.PlanTurn, u.ID); err != nil {
+			return err
+		}
 	}
 	child.Until = strings.TrimSpace(title)
 	child.Depth = sp.Depth // a unit runs in its flow's chain
@@ -121,8 +124,28 @@ func (s *Service) startUnit(c *command.Ctx, flow domain.Item, sp *Spec, a Action
 	if err != nil {
 		return err
 	}
-	u.Item, u.Brief = it.ID, "" // the brief lives on the unit item now
+	u.Item = it.ID
 	return nil
+}
+
+// plannedBrief is the whole brief of a planned unit, as the planning turn reported it (its result keeps the plan; the
+// flow's state does not). A flow planned before the state named its planning turn has none: the unit starts without.
+func plannedBrief(tx *store.Tx, turn, unit string) (string, error) {
+	if turn == "" {
+		return "", nil
+	}
+	ti, err := items.Get(tx, turn)
+	if err != nil {
+		return "", err
+	}
+	if _, res, ok := turnOf(ti); ok && res != nil {
+		for _, pu := range res.Units {
+			if pu.ID == unit {
+				return strings.TrimSpace(pu.Brief), nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // dropUnits ends the unit subflows still running when their flow ends: the unit item is dropped and its turn in
