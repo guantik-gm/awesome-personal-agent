@@ -671,6 +671,13 @@ Envelopes of existing types are unchanged, with one exception: in the payload of
 
 ## B.6 Changes in v0.2.0 to existing contracts
 
+Integration branch for units (2026-12-17, main document §7.3, §13.6, Appendix A.2, Decision 149): additive; no ledger structure change and no migration.
+
+- **Additive**: `spec.flow.integration` (set when a playbook flow with an expand step starts, copied to its unit subflows; absent on flows started earlier); the `headless.remote_args` placeholder `{base_branch}` (the integration branch for a unit subflow's turn, empty otherwise); the unit step `integrate`.
+- **Behavior changes**: the built-in `unit-delivery` has an `integrate` step after `review` (merge into the integration branch; `again` goes to `fix`), so a unit is `done` only once merged and `max_turns` is 16 (was 12); `plan-units` merges the integration branch into the default branch (brief `merge-units`, was `merge`). Built-in `flow` pack 1.3.0 → 1.4.0. Flows in progress keep their pinned playbook; a unit started by an earlier flow has no integration branch and its `integrate` step reports `advance` without merging.
+- **What callers need to change**: nothing for declarations that do not use `{base_branch}`: the placeholder expands to empty and the working directory comes from the default branch as before. An executor's wrapper that wants units to see upstream work declares `--apa-base={base_branch}` in `remote_args` and, when it is not empty and exists on the remote, makes the per-item working directory from it instead of the default branch (a declaration that uses the placeholder is refused by older binaries as an unknown placeholder, so upgrade APA first).
+- **Rollback**: an older binary ignores `spec.flow.integration`; units then start from the default branch and the unit playbook it loads has no `integrate` step.
+
 Whole unit briefs on unit items (2026-12-17, main document §6.3, §7.3, Appendix C.6a):
 
 - **Ledger structure**: unchanged; no migration, no new event type. `spec.flow.state` adds the optional `plan_turn` (the turn whose result planned the units); `state.planned[]` and `state.units[]` no longer carry `brief` (a `brief` key left in a stored state is ignored when read and dropped on the flow's next write).

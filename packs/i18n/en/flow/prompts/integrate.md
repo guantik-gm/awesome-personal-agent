@@ -1,0 +1,4 @@
+---
+agent: task
+---
+Step: integrate. Review has passed; merge this unit's branch into the integration branch named in the brief. The unit is done only once it is merged, and downstream units start from the integration branch. Steps: fetch; if the integration branch does not exist on the remote yet, create it from the default branch; merge the integration branch into this unit's branch (resolve conflicts here) and run this unit's tests again; then push to the integration branch (a rejected push means another unit merged first: fetch, merge, push again). On success report advance with evidence (the commit on the integration branch). If the tests fail after resolving conflicts, or the merge changed another unit's behavior, report again and write the conflicting files and the cause in the summary; the fix step redoes the work. When the brief names no integration branch there is nothing to merge into: report advance and say so.

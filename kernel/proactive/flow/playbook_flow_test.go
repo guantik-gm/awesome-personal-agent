@@ -168,7 +168,7 @@ func TestCase2AChangeDelivery(t *testing.T) {
 	x := e.projectItem(proj, "fix the double charge")
 	e.startPlaybook(x, "change-delivery")
 	sp := e.spec(x)
-	if b := sp.Budget; b.MaxTurns != 20 || b.MaxAgain != 3 || b.MaxIdle != 2 || b.MaxParallel != 3 || sp.Pack != "flow@1.3.0" || sp.Graph == nil {
+	if b := sp.Budget; b.MaxTurns != 20 || b.MaxAgain != 3 || b.MaxIdle != 2 || b.MaxParallel != 3 || sp.Pack != "flow@1.4.0" || sp.Graph == nil {
 		t.Fatalf("budget or pin: %+v %s", b, sp.Pack)
 	}
 	t1 := e.current(x)
@@ -453,6 +453,10 @@ func TestCase2BPlanUnits(t *testing.T) {
 	e.play(u1.Item, "implement", Result{Conclusion: ResAdvance, Change: smallChange})
 	e.play(u1.Item, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
 	e.play(u1.Item, "review", Result{Conclusion: ResAdvance})
+	if p := e.item(u1.Item).Phase; p == domain.PhaseDone || unit("u2").State != UnitPending {
+		t.Fatalf("u1 is done (%s) or u2 started before u1 was merged into the integration branch", p)
+	}
+	e.play(u1.Item, "integrate", Result{Conclusion: ResAdvance})
 	if p := e.item(u1.Item).Phase; p != domain.PhaseDone {
 		t.Fatalf("u1 phase %s", p)
 	}
@@ -476,6 +480,7 @@ func TestCase2BPlanUnits(t *testing.T) {
 	e.play(u2.Item, "implement", Result{Conclusion: ResAdvance})
 	e.play(u2.Item, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
 	e.play(u2.Item, "review", Result{Conclusion: ResAdvance})
+	e.play(u2.Item, "integrate", Result{Conclusion: ResAdvance})
 	// The owner ends u3: every unit has an outcome; the acceptance turn summarizes them.
 	e.must(ownerID, "decision.answer", map[string]any{"id": u3.Item, "choice": "end"})
 	e.sync()
@@ -501,6 +506,75 @@ func TestCase2BPlanUnits(t *testing.T) {
 		e.guaranteed(id)
 	}
 	e.verify()
+}
+
+// Units start from the flow's integration branch, which holds the upstream units already merged; the flow's own turns
+// keep starting from the default branch. A unit delivered on its own (no flow, no integration branch) has none.
+func TestUnitsStartFromIntegrationBranch(t *testing.T) {
+	e, proj := deliveryEnv(t)
+	y := e.projectItem(proj, "orders v2")
+	e.startPlaybook(y, "plan-units")
+	want := IntegrationBranch(y)
+	if got := e.spec(y).Integration; got != want {
+		t.Fatalf("flow integration = %q, want %q", got, want)
+	}
+	e.play(y, "plan", Result{Conclusion: ResAdvance, Units: []Unit{{ID: "u1", Title: "schema"}, {ID: "u2", Title: "api", Deps: []string{"u1"}}}})
+	baseOf := func(item string) string {
+		for _, s := range slices.Backward(e.sp.starts) {
+			if s.Flow == item {
+				return s.Base
+			}
+		}
+		t.Fatalf("no turn started for %s", item)
+		return ""
+	}
+	var u1, u2 string
+	for _, u := range e.spec(y).State.Units {
+		if u.ID == "u1" {
+			u1 = u.Item
+		}
+	}
+	if b := baseOf(u1); b != want {
+		t.Fatalf("u1 turn base = %q, want %q", b, want)
+	}
+	if b := baseOf(y); b != "" {
+		t.Fatalf("the flow's own planning turn has base %q, want the default branch", b)
+	}
+	if brief := e.item(e.current(u1).ID).Body; !strings.Contains(brief, want) {
+		t.Fatalf("unit brief does not name the integration branch:\n%s", brief)
+	}
+	e.play(u1, "implement", Result{Conclusion: ResAdvance, Change: smallChange})
+	e.play(u1, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
+	e.play(u1, "review", Result{Conclusion: ResAdvance})
+	e.play(u1, "integrate", Result{Conclusion: ResAdvance})
+	for _, u := range e.spec(y).State.Units {
+		if u.ID == "u2" {
+			u2 = u.Item
+		}
+	}
+	if u2 == "" || baseOf(u2) != want {
+		t.Fatalf("u2 (item %q) did not start from %q after u1 was integrated", u2, want)
+	}
+	if sp := e.spec(u2); sp.Integration != want {
+		t.Fatalf("u2 carries integration %q", sp.Integration)
+	}
+	// A conflict while integrating sends the unit back to fix; it goes through verify and review again.
+	e.play(u2, "implement", Result{Conclusion: ResAdvance})
+	e.play(u2, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
+	e.play(u2, "review", Result{Conclusion: ResAdvance})
+	e.play(u2, "integrate", Result{Conclusion: ResAgain, Summary: "conflict in api/orders.go"})
+	if c := e.current(u2); c.Step != "fix" {
+		t.Fatalf("after a merge conflict the unit is on %q, want fix", c.Step)
+	}
+	if p := e.item(u2).Phase; p == domain.PhaseDone {
+		t.Fatal("a unit with a merge conflict is done")
+	}
+	// A standalone unit-delivery flow has no integration branch and no base.
+	z := e.projectItem(proj, "one unit")
+	e.startPlaybook(z, "unit-delivery")
+	if e.spec(z).Integration != "" || baseOf(z) != "" {
+		t.Fatalf("standalone unit flow: integration %q base %q", e.spec(z).Integration, baseOf(z))
+	}
 }
 
 // Case 2B row 2: planned units that form a cycle send the plan back (rework, kernel finding units_invalid).
