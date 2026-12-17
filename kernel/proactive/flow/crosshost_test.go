@@ -416,3 +416,16 @@ func TestCrossHostTurnCarriesTheSubject(t *testing.T) {
 		return nil
 	})
 }
+
+// The flow item a cross-host turn reads carries a body of any flow cut at flowRunes, but a unit's body, which is the
+// unit's task description, whole: a cut brief would leave the executor on another machine without part of its task.
+func TestFlowMaterialCutsFlowBodyNotUnitBody(t *testing.T) {
+	body := strings.Repeat("把结算拆成独立步骤。", 1000) + "TAIL-MARK" // 9000+ characters
+	it := domain.Item{ID: "itm_x", Title: "t", Body: body}
+	if m := flowMaterial(it, Spec{}); strings.Contains(m, "TAIL-MARK") || !strings.Contains(m, "已截断") {
+		t.Errorf("a long flow body was not cut:\n%.200s", m)
+	}
+	if m := flowMaterial(it, Spec{Origin: OriginUnit}); !strings.Contains(m, body) || strings.Contains(m, "已截断") {
+		t.Errorf("a unit body was cut (%d characters in the material)", len([]rune(m)))
+	}
+}
