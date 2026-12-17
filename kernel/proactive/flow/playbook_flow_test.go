@@ -649,63 +649,118 @@ func TestIntegrationMergeIntoDefaultBranchIsMergeOwn(t *testing.T) {
 	}
 }
 
-// The integration branch carries every unit's change, so the negative facts of §7.2 hold over the whole tree: a unit
-// with an external correlation key, or one holding a pull-request event the owner did not open, keeps the final merge
-// merge_external even though the units' own push_branch grants are what the merge reading rests on.
-func TestIntegrationMergeWithForeignUnitStaysMergeExternal(t *testing.T) {
-	cases := map[string]func(e *env, unit string){
-		"external key": func(e *env, unit string) {
-			e.update(func(tx *store.Tx) error {
-				_, _, err := items.RelateKey(tx, unit, items.Correlation{Key: "o/r#9"}, e.now)
-				return err
-			})
-		},
-		"foreign pull request event": func(e *env, unit string) {
-			src := domain.Source{ID: "src_code"}
-			e.update(func(tx *store.Tx) error {
-				if err := runner.AppendInternal(tx, src, domain.SourceEvent{ID: "pr-9-opened", Type: "pr.opened", Subject: "alice's PR", OccurredAt: e.now,
-					Sender: "alice", SenderVerified: true, CorrelationKeys: []string{"o/r#9"}}); err != nil {
-					return err
-				}
-				evs, err := runner.Events(tx, src.ID)
-				if err != nil || len(evs) != 1 {
-					t.Fatalf("source event: %v %d", err, len(evs))
-				}
-				return runner.SetDisposition(tx, evs[0].ID, domain.DispositionProposed, unit, "")
-			})
-		},
+// holdEvent attaches a source event of the given type, sender and correlation key to an item, as a rule's proposal would.
+func (e *env) holdEvent(item, id, typ, sender, key string) {
+	e.t.Helper()
+	src := domain.Source{ID: "src_code"}
+	e.update(func(tx *store.Tx) error {
+		if err := runner.AppendInternal(tx, src, domain.SourceEvent{ID: id, Type: typ, Subject: id, OccurredAt: e.now,
+			Sender: sender, SenderVerified: true, CorrelationKeys: []string{key}}); err != nil {
+			return err
+		}
+		evs, err := runner.Events(tx, src.ID)
+		if err != nil || len(evs) == 0 {
+			e.t.Fatalf("source events: %v %d", err, len(evs))
+		}
+		return runner.SetDisposition(tx, evs[len(evs)-1].ID, domain.DispositionProposed, item, "")
+	})
+}
+
+func (e *env) relate(item, key string) {
+	e.t.Helper()
+	e.update(func(tx *store.Tx) error {
+		_, _, err := items.RelateKey(tx, item, items.Correlation{Key: key}, e.now)
+		return err
+	})
+}
+
+// finishUnit plays a unit through its subflow to the merge into the integration branch.
+func (e *env) finishUnit(unit string) {
+	e.t.Helper()
+	e.play(unit, "implement", Result{Conclusion: ResAdvance, Change: smallChange})
+	e.play(unit, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
+	e.play(unit, "review", Result{Conclusion: ResAdvance})
+	e.play(unit, "integrate", Result{Conclusion: ResAdvance})
+}
+
+func (e *env) unitItem(flow, id string) string {
+	e.t.Helper()
+	for _, u := range e.spec(flow).State.Units {
+		if u.ID == id {
+			return u.Item
+		}
 	}
-	for name, mark := range cases {
-		t.Run(name, func(t *testing.T) {
+	e.t.Fatalf("flow %s has no unit %s", flow, id)
+	return ""
+}
+
+// The integration branch carries every unit's change, so the negative facts of §7.2 (an external key, a pull-request
+// event the owner did not open) on any unit the flow ever started keep the final merge merge_external, whichever of the
+// two readings the flow itself would satisfy: the flow holding the owner's own opened event with the subject key (the
+// first), or its units' push_branch grants (the second). A unit replaced by a new plan after it was merged still counts.
+// The clean runs are the control: the merge stays merge_own.
+func TestIntegrationMergeWithForeignUnitStaysMergeExternal(t *testing.T) {
+	foreignPR := func(e *env, unit string) { e.holdEvent(unit, "pr-9-opened", "pr.opened", "alice", "o/r#9") }
+	externalKey := func(e *env, unit string) { e.relate(unit, "o/r#9") }
+	clean := func(*env, string) {}
+	ownerHeld := func(e *env, flow string) { // the first reading: the owner's own issue, registered as the subject
+		e.holdEvent(flow, "issue-5-opened", "issue.opened", "me", "o/r#5")
+		e.relate(flow, "o/r#5")
+	}
+	none := func(*env, string) {}
+	cases := []struct {
+		name   string
+		parent func(e *env, flow string)
+		mark   func(e *env, unit string)
+		replan bool // the marked unit is the one of the first plan, replaced by a clean unit after accept said again
+		want   domain.AskClass
+	}{
+		{"clean units, second reading", none, clean, false, domain.ClassMergeOwn},
+		{"clean units, first reading", ownerHeld, clean, false, domain.ClassMergeOwn},
+		{"external key, second reading", none, externalKey, false, domain.ClassMergeExternal},
+		{"foreign event, second reading", none, foreignPR, false, domain.ClassMergeExternal},
+		{"external key, first reading", ownerHeld, externalKey, false, domain.ClassMergeExternal},
+		{"foreign event, first reading", ownerHeld, foreignPR, false, domain.ClassMergeExternal},
+		{"replaced unit with foreign event, second reading", none, foreignPR, true, domain.ClassMergeExternal},
+		{"replaced unit with external key, first reading", ownerHeld, externalKey, true, domain.ClassMergeExternal},
+		{"replaced clean unit", none, clean, true, domain.ClassMergeOwn},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
 			e, proj := deliveryEnv(t)
 			e.f.o.OwnerOf = func(_ *store.Tx, ev domain.SourceEvent) bool { return ev.SenderVerified && ev.Sender == "me" }
 			e.must(ownerID, "project.automation", map[string]any{"id": proj, "autonomy": map[string]string{"deploy": "owner"},
 				"role_executor": map[string]string{"implementer": "impl", "reviewer": "rev", "planner": "planner", "acceptor": "planner", "verifier": "rev"}})
 			y := e.projectItem(proj, "orders v2")
+			c.parent(e, y)
 			e.startPlaybook(y, "plan-units")
-			e.play(y, "plan", Result{Conclusion: ResAdvance, Units: []Unit{{ID: "u1", Title: "take over alice's change"}, {ID: "u2", Title: "clean unit"}}})
-			var u1, u2 string
-			for _, u := range e.spec(y).State.Units {
-				if u.ID == "u1" {
-					u1 = u.Item
-				} else {
-					u2 = u.Item
+			e.play(y, "plan", Result{Conclusion: ResAdvance, Units: []Unit{{ID: "u1", Title: "first plan"}, {ID: "u2", Title: "clean unit"}}})
+			u1, u2 := e.unitItem(y, "u1"), e.unitItem(y, "u2")
+			c.mark(e, u1)
+			e.finishUnit(u1)
+			e.finishUnit(u2)
+			if c.replan {
+				e.play(y, "accept", Result{Conclusion: ResAgain, Findings: []Finding{blocker("F1")}})
+				e.play(y, "plan", Result{Conclusion: ResAdvance, Units: []Unit{{ID: "u3", Title: "clean replacement"}}})
+				if us := e.spec(y).State.Units; len(us) != 1 || us[0].ID != "u3" {
+					t.Fatalf("units after the new plan: %+v", us)
 				}
-			}
-			mark(e, u1)
-			for _, u := range []string{u1, u2} {
-				e.play(u, "implement", Result{Conclusion: ResAdvance, Change: smallChange})
-				e.play(u, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
-				e.play(u, "review", Result{Conclusion: ResAdvance})
-				e.play(u, "integrate", Result{Conclusion: ResAdvance})
+				e.finishUnit(e.unitItem(y, "u3"))
 			}
 			e.play(y, "accept", Result{Conclusion: ResAdvance, Verification: "integration ok"})
 			ps := e.permits(y)
-			if _, ok := permitOf(ps, domain.ClassMergeOwn); ok {
-				t.Fatalf("merge_own was not tightened: %+v", ps)
+			other := domain.ClassMergeExternal
+			if c.want == domain.ClassMergeExternal {
+				other = domain.ClassMergeOwn
 			}
-			if _, ok := permitOf(ps, domain.ClassMergeExternal); !ok {
-				t.Fatalf("no merge_external permit: %+v", ps)
+			if _, ok := permitOf(ps, c.want); !ok {
+				t.Fatalf("no %s permit: %+v", c.want, ps)
+			}
+			if _, ok := permitOf(ps, other); ok {
+				t.Fatalf("%s permit present, want only %s: %+v", other, c.want, ps)
+			}
+			if n := e.questions(y); (c.want == domain.ClassMergeOwn) != (n == 0) {
+				t.Fatalf("questions on the flow = %d with %s", n, c.want)
 			}
 		})
 	}

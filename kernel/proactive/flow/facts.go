@@ -395,48 +395,63 @@ func (s *Service) autonomy(tx *store.Tx, it domain.Item, sp Spec, f Facts, pol p
 // owner; or, when the subject is the flow item itself (the flow has no external subject), the pull request the flow's
 // own turn opened under a push_branch permit it was granted. A flow that holds a pull-request event opened by anyone
 // else, or by an unknown sender, never gets the second reading: the source event is the authority there. For a flow
-// with an integration branch the branch holds its units' changes too, so the same two negative facts (an external key,
-// a pull-request event not opened by the owner) are read over the whole tree: one such unit rules the reading out.
+// with an integration branch the branch holds the changes of every unit it ever started, so the two negative facts on
+// a unit (a key registered for it, a pull-request event not opened by the owner) are read before either reading and
+// rule both out; the flow's own negative facts keep their place in each reading.
 func (s *Service) authoredByOwner(tx *store.Tx, flow string, sp Spec, subject string) bool {
+	units, err := unitItems(tx, flow, sp)
+	if err != nil {
+		return false
+	}
+	for _, u := range units {
+		if keys, err := items.Correlations(tx, u); err != nil || len(keys) != 0 {
+			return false
+		}
+		for _, ev := range s.sourceEvents(tx, u) {
+			if strings.HasSuffix(ev.Type, ".opened") && (s.o.OwnerOf == nil || !s.o.OwnerOf(tx, ev)) {
+				return false
+			}
+		}
+	}
 	foreign := false
-	tree := branchItems(flow, sp)
-	for _, holder := range tree {
-		for _, ev := range s.sourceEvents(tx, holder) {
-			if !strings.HasSuffix(ev.Type, ".opened") {
-				continue
-			}
-			if s.o.OwnerOf == nil || !s.o.OwnerOf(tx, ev) {
-				foreign = true
-				continue
-			}
-			if holder == flow && hasKey(ev, subject) {
-				return true
-			}
+	for _, ev := range s.sourceEvents(tx, flow) {
+		if !strings.HasSuffix(ev.Type, ".opened") {
+			continue
+		}
+		if s.o.OwnerOf == nil || !s.o.OwnerOf(tx, ev) {
+			foreign = true
+			continue
+		}
+		if hasKey(ev, subject) {
+			return true
 		}
 	}
 	if subject != flow || foreign {
 		return false
 	}
-	for _, holder := range tree {
-		if keys, err := items.Correlations(tx, holder); err != nil || len(keys) != 0 {
-			return false
-		}
-	}
-	return s.pushedOwnBranch(tx, flow, sp)
+	keys, err := items.Correlations(tx, flow)
+	return err == nil && len(keys) == 0 && s.pushedOwnBranch(tx, flow, units)
 }
 
-// branchItems are the items whose changes the flow's branch carries: the flow itself and, for a flow with an integration
-// branch (plan-units), its units, whose subflows pushed the branch the final merge brings into the default branch.
-func branchItems(flow string, sp Spec) []string {
-	out := []string{flow}
-	if sp.Integration != "" && sp.Origin != OriginUnit {
-		for _, u := range sp.State.Units {
-			if u.Item != "" {
-				out = append(out, u.Item)
-			}
+// unitItems are the unit subflows a flow with an integration branch (plan-units) ever started: the integration branch
+// carries the changes of all of them, so a unit replaced by a new plan, already merged into the branch, still counts.
+// They are read off the ledger (children of the flow whose spec names it as parent_flow), not off State.Units, which
+// holds only the current plan.
+func unitItems(tx *store.Tx, flow string, sp Spec) ([]string, error) {
+	if sp.Integration == "" || sp.Origin == OriginUnit {
+		return nil, nil
+	}
+	kids, err := items.Children(tx, flow)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, k := range kids {
+		if ks, ok := specOf(k); ok && ks.Origin == OriginUnit && ks.ParentFlow == flow {
+			out = append(out, k.ID)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // pushedOwnBranch reports whether the flow's playbook step engine (stepPermit, Turn empty) was granted push_branch for
@@ -444,8 +459,8 @@ func branchItems(flow string, sp Spec) []string {
 // authored it. A flow with an integration branch (plan-units) has no push step of its own: its unit subflows pushed the
 // branch the final merge brings into the default branch, so their step grants count the same way. A permit a turn
 // asked for by hand through flow.permit carries the turn and is not trusted.
-func (s *Service) pushedOwnBranch(tx *store.Tx, flow string, sp Spec) bool {
-	for _, sub := range branchItems(flow, sp) {
+func (s *Service) pushedOwnBranch(tx *store.Tx, flow string, units []string) bool {
+	for _, sub := range append([]string{flow}, units...) {
 		ps, err := decisions.FlowPermits(tx, sub)
 		if err != nil {
 			return false
