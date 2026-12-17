@@ -7,13 +7,13 @@
                                                         The result is read from the daemon's timeline (`paseo logs`),
                                                         not from a local file, so it survives an APA restart mid-run.
   paseo-apa cancel <run_id> [--host H]                  headless.cancel: stop that agent
-  paseo-apa prepare [--host H] --apa-repo URL --apa-item ID
+  paseo-apa prepare [--host H] --apa-repo URL --apa-item ID [--apa-base BRANCH]
                                                         prepare the working directory a launch would use on H
                                                         and print it (to warm a machine up, or to check it)
 
 Working directory, decided at launch the same way for a remote daemon (`--host`) and for this machine (no --host);
 the --apa-* flags come from the declaration's
-remote_args ({item_id}, {repo}, {checkout}) and are never passed on to paseo:
+remote_args ({item_id}, {repo}, {checkout}, {base_branch}) and are never passed on to paseo:
   1. an explicit `--cwd` in the arguments (e.g. from an executor handle), else
   2. --apa-checkout: the checkout the project registers for that machine (ops work that needs a live directory), else
   3. --apa-repo with --apa-item: a per-item git worktree under ~/.apa/workspaces on that machine; only git is run,
@@ -21,7 +21,10 @@ remote_args ({item_id}, {repo}, {checkout}) and are never passed on to paseo:
      Windows OpenSSH all work), directly on this machine:
        ~/.apa/workspaces/repos/<owner>/<repo>                cache: cloned once, fetched before each launch
        ~/.apa/workspaces/worktrees/<owner>/<repo>/<item>     branch apa/<item> off the remote's default branch;
-                                                             reused as is when it already exists (relaunch, rerun)
+                                                             reused as is when it already exists (relaunch, rerun);
+                                                             with --apa-base (the flow's integration branch, set for the
+                                                             units of a flow) a new branch starts from origin/<that branch>
+                                                             when it exists on the remote, else from the default branch
   4. otherwise REMOTE_CWD (runs without a project repository; on this machine the caller's directory is kept).
 
 Exit codes (the declaration's headless.exit_codes):
@@ -87,7 +90,7 @@ SCP_URL = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9_][A-Za-z0-9._-]*:
 # git errors that a later attempt can get past (network trouble, a lock held by another launch): exit 75, APA retries
 GIT_TRANSIENT = re.compile(r"could not resolve host|connection reset|failed to connect|send failure|recv failure|network is (down|unreachable)"
                            r"|unable to create '[^']*\.lock'|timed out", re.I)
-APA_FLAGS = ('--apa-item', '--apa-repo', '--apa-checkout')
+APA_FLAGS = ('--apa-item', '--apa-repo', '--apa-checkout', '--apa-base')
 
 
 class Unreachable(Exception):
@@ -252,9 +255,10 @@ def run_git(alias, args, timeout=GIT_TIMEOUT):
     return p.returncode, p.stdout, p.stderr
 
 
-def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5):
+def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5, base_branch=None):
     """Make sure ~/.apa/workspaces has a fresh cache of url and a worktree for item on alias (None: this machine);
-    return its absolute path."""
+    return its absolute path. A new worktree starts from origin/<base_branch> (a unit of a flow starts from the flow's
+    integration branch) when that branch exists on the remote, else from the remote's default branch."""
     git = git or (lambda args: run_git(alias, args))
     where = alias or 'this machine'
     slug = repo_slug(url)
@@ -319,6 +323,9 @@ def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5):
         return found  # a relaunch or a rerun of this item: keep whatever work is there
     rel = posixpath.relpath(wt, base)  # git -C base resolves the new worktree's path from there
     branch = f'apa/{item}'
+    if base_branch and SAFE_REF.match(base_branch) and '..' not in base_branch and \
+            git(['-C', base, 'show-ref', '--verify', '--quiet', f'refs/remotes/origin/{base_branch}'])[0] == 0:
+        ref = f'origin/{base_branch}'
     git(['-C', base, 'worktree', 'prune'])
     if git(['-C', base, 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'])[0] == 0:
         # the branch outlived its worktree: check it out again, keeping its commits
@@ -341,7 +348,7 @@ def workdir(host, args, flags, git=None):
         return flags['checkout']
     alias = ssh_alias(host)
     if flags.get('repo') and flags.get('item') and (alias or host is None):
-        return prepare(alias, flags['repo'], flags['item'], git)
+        return prepare(alias, flags['repo'], flags['item'], git, base_branch=flags.get('base'))
     return remote_cwd().get(host)
 
 
@@ -476,7 +483,7 @@ def main(argv):
                 print('usage: paseo-apa prepare [--host H] --apa-repo URL --apa-item ID', file=sys.stderr)
                 return 2
             try:
-                print(prepare(alias, flags['repo'], flags['item']))
+                print(prepare(alias, flags['repo'], flags['item'], base_branch=flags.get('base')))
             except PrepFailed as e:
                 print(f'paseo-apa: workspace: {e}', file=sys.stderr)
                 return 1
@@ -588,6 +595,7 @@ def selftest_workspace():
         assert repo_slug(bad) is None, bad
     assert ssh_alias('far:6767') == 'far' and all(ssh_alias(h) is None for h in ('-oProxyCommand=x:1', '.', '..:1', ''))
     assert take_apa_flags(['run', '--apa-item=itm_1', '--apa-repo', 'u', '--apa-checkout=', 'p']) == (['run', 'p'], {'item': 'itm_1', 'repo': 'u'})
+    assert take_apa_flags(['run', '--apa-base=apa/x-integration']) == (['run'], {'base': 'apa/x-integration'})
 
     def fake_git(state):
         """A remote with state['dirs'] (repository roots, relative to home) and state['branches']; records each call in
@@ -604,6 +612,8 @@ def selftest_workspace():
                 if args[1] in state['dirs']:
                     return 0, state.get('top', '/home/u/') + args[1] + '\n\n', ''
                 return (0, '/home/u\n' + args[1] + '/\n', '') if state.get('home_repo') else (128, '', 'fatal: cannot change to')
+            if 'show-ref' in args and args[-1].startswith('refs/remotes/origin/'):
+                return (0, '', '') if args[-1][len('refs/remotes/origin/'):] in state.get('remote_branches', ()) else (1, '', '')
             if 'show-ref' in args:
                 return (0, '', '') if args[-1][len('refs/heads/'):] in state.get('branches', ()) else (1, '', '')
             if 'worktree' in args and 'add' in args:
@@ -637,6 +647,12 @@ def selftest_workspace():
     assert f'-C {base} worktree add --quiet -b apa/itm_1 ../../../worktrees/o/r/itm_1 origin/main' in fresh['calls'], fresh['calls']
     upper = {'dirs': set(), 'calls': []}  # another spelling of the same repository shares its cache
     assert prepare('far', 'https://H/O/R.git', 'itm_1', fake_git(upper)) == '/home/u/' + wt
+    based = {'dirs': {base}, 'calls': [], 'remote_branches': {'apa/itm_0-integration'}}  # a unit starts from the integration branch
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(based), base_branch='apa/itm_0-integration') == '/home/u/' + wt
+    assert f'-C {base} worktree add --quiet -b apa/itm_1 ../../../worktrees/o/r/itm_1 origin/apa/itm_0-integration' in based['calls'], based['calls']
+    nobase = {'dirs': {base}, 'calls': []}  # the branch does not exist yet, or none is asked for: the default branch as before
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(nobase), base_branch='apa/itm_0-integration') == '/home/u/' + wt
+    assert f'-C {base} worktree add --quiet -b apa/itm_1 ../../../worktrees/o/r/itm_1 origin/main' in nobase['calls'], nobase['calls']
     cached = {'dirs': {base}, 'calls': []}
     assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(cached)) == '/home/u/' + wt
     assert any('fetch' in c for c in cached['calls']) and not any(c.startswith('clone') for c in cached['calls'])
