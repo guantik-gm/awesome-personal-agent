@@ -577,6 +577,77 @@ func TestUnitsStartFromIntegrationBranch(t *testing.T) {
 	}
 }
 
+// A unit of a flow with an integration branch is done only once merged into it: a turn that reports done on the way goes
+// on along the graph, so the downstream unit does not start on an upstream unit that is not in the branch. The same holds
+// for the flow itself after its units: an acceptance reported done still goes through the merge into the default branch.
+func TestIntegrationFlowsDoNotEndBeforeTheMerge(t *testing.T) {
+	e, proj := deliveryEnv(t)
+	y := e.projectItem(proj, "orders v2")
+	e.startPlaybook(y, "plan-units")
+	e.play(y, "plan", Result{Conclusion: ResAdvance, Units: []Unit{{ID: "u1", Title: "schema"}, {ID: "u2", Title: "api", Deps: []string{"u1"}}}})
+	var u1, u2 string
+	itemOf := func(id string) string {
+		for _, u := range e.spec(y).State.Units {
+			if u.ID == id {
+				return u.Item
+			}
+		}
+		return ""
+	}
+	u1 = itemOf("u1")
+	e.play(u1, "implement", Result{Conclusion: ResAdvance, Change: smallChange})
+	e.play(u1, "verify", Result{Conclusion: ResDone, Verification: "ok"})
+	if c := e.current(u1); c.Step != "review" || e.item(u1).Phase == domain.PhaseDone || itemOf("u2") != "" {
+		t.Fatalf("verify reported done: unit on %q (phase %s), u2 item %q", c.Step, e.item(u1).Phase, itemOf("u2"))
+	}
+	e.play(u1, "review", Result{Conclusion: ResAdvance})
+	e.play(u1, "integrate", Result{Conclusion: ResDone, Verification: "ok"})
+	if e.item(u1).Phase != domain.PhaseDone {
+		t.Fatalf("u1 phase %s after integrate", e.item(u1).Phase)
+	}
+	if u2 = itemOf("u2"); u2 == "" {
+		t.Fatal("u2 did not start once u1 was integrated")
+	}
+	e.play(u2, "implement", Result{Conclusion: ResAdvance})
+	e.play(u2, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
+	e.play(u2, "review", Result{Conclusion: ResAdvance})
+	e.play(u2, "integrate", Result{Conclusion: ResAdvance})
+	e.play(y, "accept", Result{Conclusion: ResDone, Verification: "integration ok"})
+	if e.item(y).Phase == domain.PhaseDone || e.spec(y).State.Turn == nil && e.item(y).Ask == nil {
+		t.Fatalf("accept reported done: flow phase %s, state %+v", e.item(y).Phase, e.spec(y).State)
+	}
+}
+
+// With merge_own automatic, the final merge of an integration branch is the flow's own change (its units pushed the
+// branch under their own push_branch grants): it is granted without asking the owner (§7.2, Decision 149).
+func TestIntegrationMergeIntoDefaultBranchIsMergeOwn(t *testing.T) {
+	e, proj := deliveryEnv(t)
+	e.must(ownerID, "project.automation", map[string]any{"id": proj, "autonomy": map[string]string{"deploy": "owner"},
+		"role_executor": map[string]string{"implementer": "impl", "reviewer": "rev", "planner": "planner", "acceptor": "planner", "verifier": "rev"}})
+	y := e.projectItem(proj, "orders v2")
+	e.startPlaybook(y, "plan-units")
+	e.play(y, "plan", Result{Conclusion: ResAdvance, Units: []Unit{{ID: "u1", Title: "schema"}}})
+	u1 := e.spec(y).State.Units[0].Item
+	e.play(u1, "implement", Result{Conclusion: ResAdvance, Change: smallChange})
+	e.play(u1, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
+	e.play(u1, "review", Result{Conclusion: ResAdvance})
+	e.play(u1, "integrate", Result{Conclusion: ResAdvance})
+	e.play(y, "accept", Result{Conclusion: ResAdvance, Verification: "integration ok"})
+	if c := e.current(y); c.Step != "merge" {
+		t.Fatalf("flow on %q, want merge", c.Step)
+	}
+	if n := e.questions(y); n != 0 {
+		t.Fatalf("questions on the flow = %d, want 0: merge_own is automatic", n)
+	}
+	ps := e.permits(y)
+	if p, ok := permitOf(ps, domain.ClassMergeOwn); !ok || p.State != decisions.PermitGranted || p.Via != decisions.ViaAutonomy {
+		t.Fatalf("merge_own permit: %+v", ps)
+	}
+	if _, ok := permitOf(ps, domain.ClassMergeExternal); ok {
+		t.Fatalf("merge_own was tightened to merge_external: %+v", ps)
+	}
+}
+
 // Case 2B row 2: planned units that form a cycle send the plan back (rework, kernel finding units_invalid).
 func TestCase2BCyclicUnitsAreReplanned(t *testing.T) {
 	e, proj := deliveryEnv(t)

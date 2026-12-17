@@ -746,7 +746,7 @@ func (s *Service) permit() command.Spec {
 				turn = sp.State.Turn.ID
 			}
 			return decisions.Permit(c, decisions.PermitRequest{Flow: it.ID, Turn: turn, Gen: sp.State.Gen, Effect: v.Effect, Subject: strings.TrimSpace(v.Subject),
-				Version: v.Version, AuthorIsOwner: s.authoredByOwner(c.Tx, it.ID, v.Subject), Policy: pol, Scope: scope})
+				Version: v.Version, AuthorIsOwner: s.authoredByOwner(c.Tx, it.ID, sp, v.Subject), Policy: pol, Scope: scope})
 		}}
 }
 

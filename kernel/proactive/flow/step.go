@@ -148,7 +148,7 @@ func (s *Service) stepPermit(c *command.Ctx, it domain.Item, sp Spec, st State, 
 		subject = it.ID
 	}
 	return decisions.Permit(c, decisions.PermitRequest{Flow: it.ID, Gen: st.Gen, Effect: req.Effect, Subject: subject, Version: st.Subject,
-		AuthorIsOwner: s.authoredByOwner(c.Tx, it.ID, subject), Policy: pol, Scope: scope})
+		AuthorIsOwner: s.authoredByOwner(c.Tx, it.ID, sp, subject), Policy: pol, Scope: scope})
 }
 
 // apply records one step's actions and the new state (§4.6 of the W29 design). The flow item gets exactly one item

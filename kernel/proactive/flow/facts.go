@@ -395,7 +395,7 @@ func (s *Service) autonomy(tx *store.Tx, it domain.Item, sp Spec, f Facts, pol p
 // owner; or, when the subject is the flow item itself (the flow has no external subject), the pull request the flow's
 // own turn opened under a push_branch permit it was granted. A flow that holds a pull-request event opened by anyone
 // else, or by an unknown sender, never gets the second reading: the source event is the authority there.
-func (s *Service) authoredByOwner(tx *store.Tx, flow, subject string) bool {
+func (s *Service) authoredByOwner(tx *store.Tx, flow string, sp Spec, subject string) bool {
 	foreign := false
 	for _, ev := range s.sourceEvents(tx, flow) {
 		if !strings.HasSuffix(ev.Type, ".opened") {
@@ -413,20 +413,32 @@ func (s *Service) authoredByOwner(tx *store.Tx, flow, subject string) bool {
 		return false
 	}
 	keys, err := items.Correlations(tx, flow)
-	return err == nil && len(keys) == 0 && s.pushedOwnBranch(tx, flow)
+	return err == nil && len(keys) == 0 && s.pushedOwnBranch(tx, flow, sp)
 }
 
 // pushedOwnBranch reports whether the flow's playbook step engine (stepPermit, Turn empty) was granted push_branch for
 // the flow itself and that grant was not revoked or declined: its implement turn opened the pull request, so the flow
-// authored it. A permit a turn asked for by hand through flow.permit carries the turn and is not trusted.
-func (s *Service) pushedOwnBranch(tx *store.Tx, flow string) bool {
-	ps, err := decisions.FlowPermits(tx, flow)
-	if err != nil {
-		return false
+// authored it. A flow with an integration branch (plan-units) has no push step of its own: its unit subflows pushed the
+// branch the final merge brings into the default branch, so their step grants count the same way. A permit a turn
+// asked for by hand through flow.permit carries the turn and is not trusted.
+func (s *Service) pushedOwnBranch(tx *store.Tx, flow string, sp Spec) bool {
+	subjects := []string{flow}
+	if sp.Integration != "" && sp.Origin != OriginUnit {
+		for _, u := range sp.State.Units {
+			if u.Item != "" {
+				subjects = append(subjects, u.Item)
+			}
+		}
 	}
-	for _, p := range ps {
-		if p.Effect == domain.ClassPushBranch && p.Subject == flow && p.Turn == "" && (p.State == decisions.PermitGranted || p.State == decisions.PermitUsed) {
-			return true
+	for _, sub := range subjects {
+		ps, err := decisions.FlowPermits(tx, sub)
+		if err != nil {
+			return false
+		}
+		for _, p := range ps {
+			if p.Effect == domain.ClassPushBranch && p.Subject == sub && p.Turn == "" && (p.State == decisions.PermitGranted || p.State == decisions.PermitUsed) {
+				return true
+			}
 		}
 	}
 	return false
