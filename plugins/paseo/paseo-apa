@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+"""paseo-apa — the APA side of a Paseo declaration (appendix A.2; plugins/paseo/README.md).
+
+  paseo-apa launch <run_dir> <run_id> <paseo args...>   headless.command: `paseo run ...`, then write usage.json
+  paseo-apa await  <run_id> [--host H]                  headless.await: find the agent labelled apa_run=<run_id>,
+                                                        wait for it and print its result like `paseo run --json`.
+                                                        The result is read from the daemon's timeline (`paseo logs`),
+                                                        not from a local file, so it survives an APA restart mid-run.
+  paseo-apa cancel <run_id> [--host H]                  headless.cancel: stop that agent
+  paseo-apa prepare [--host H] --apa-repo URL --apa-item ID
+                                                        prepare the working directory a launch would use on H
+                                                        and print it (to warm a machine up, or to check it)
+
+Working directory, decided at launch the same way for a remote daemon (`--host`) and for this machine (no --host);
+the --apa-* flags come from the declaration's
+remote_args ({item_id}, {repo}, {checkout}) and are never passed on to paseo:
+  1. an explicit `--cwd` in the arguments (e.g. from an executor handle), else
+  2. --apa-checkout: the checkout the project registers for that machine (ops work that needs a live directory), else
+  3. --apa-repo with --apa-item: a per-item git worktree under ~/.apa/workspaces on that machine; only git is run,
+     with paths relative to the home directory: over ssh for a remote daemon (alias = host name, so macOS, Linux and
+     Windows OpenSSH all work), directly on this machine:
+       ~/.apa/workspaces/repos/<owner>/<repo>                cache: cloned once, fetched before each launch
+       ~/.apa/workspaces/worktrees/<owner>/<repo>/<item>     branch apa/<item> off the remote's default branch;
+                                                             reused as is when it already exists (relaunch, rerun)
+  4. otherwise REMOTE_CWD (runs without a project repository; on this machine the caller's directory is kept).
+
+Exit codes (the declaration's headless.exit_codes):
+  75 unreachable  the daemon could not be reached, timed out or returned nothing; APA retries with backoff,
+                  never fails or cancels the run for it
+   4 gone         the agent exists but its process is gone (status closed): its timeline cannot be read any more
+                  (`paseo logs` on a closed pi agent times out), so whatever it did is only on the item and in git
+   3 not_started  no agent carries the label: the launch never reached the daemon; APA launches again
+Anything else is passed through from paseo and APA treats it as a real failure.
+
+Settings (all optional): the JSON file ~/.config/paseo-apa/config.json ($PASEO_APA_CONFIG names another one), read on each call.
+APA starts this program with a minimal environment (PATH, HOME, ...), so settings live in the file, not in variables:
+  {"paseo": "<paseo executable, default `paseo` on PATH; a wrapper that passes unknown arguments through works too>",
+   "remote_cwd": {"<host:port>": "<working directory on that machine>"}}
+remote_cwd is step 4 above for a --host that has no project repository; hosts left out start where paseo starts.
+"""
+import json, os, posixpath, re, subprocess, sys, tempfile, time
+from urllib.parse import urlparse
+
+USAGE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'paseo-apa-usage')  # optional: no file, no usage.json
+CONFIG = os.path.expanduser(os.environ.get('PASEO_APA_CONFIG') or '~/.config/paseo-apa/config.json')
+RUNS = os.path.join(os.environ.get('APA_HOME') or os.path.expanduser('~/.apa'), 'runs')  # APA passes APA_HOME on when it is set
+UNREACHABLE, GONE, NOT_STARTED = 75, 4, 3
+# paseo CLI error codes that mean "the daemon is not answering right now" (paseo 0.17, `{"error": {"code": ...}}` on stderr)
+TRANSIENT = ('DAEMON_UNREACHABLE', 'DAEMON_CONNECTION_LOST', 'DAEMON_NOT_READY', 'DAEMON_NOT_RUNNING', 'DAEMON_REPLACED',
+             'DAEMON_REQUEST_TIMEOUT', 'HUB_DAEMON_CONNECTION_LOST', 'HUB_DAEMON_CONNECTION_TIMEOUT', 'HUB_AGENT_RUNTIME_TIMEOUT',
+             '[paseo wrapper] cannot read profiles')  # the last one is what a profile-expanding wrapper around paseo prints, if you use one
+QUERY_TIMEOUT = 120  # one ls/logs call; `wait` and `run` have no limit of their own (APA's run timeout ends them)
+STEER_GRACE = 2.0  # brief grace to re-check if a steer turn race transitions back to running
+WAIT_MAX_RAPID_FAILURES = 5  # consecutive rapid wait failures while agent is still running -> exit 75 (APA retries)
+WAIT_HEALTHY_SECONDS = 10.0  # a wait lasting at least this long resets rapid failure backoff
+
+
+def config():
+    """The settings file (module doc); empty when there is none. APA starts this script with a minimal environment
+    (PATH, HOME, ...), so settings live in the file, not in variables. A file that cannot be read fails the call (exit 1)."""
+    try:
+        with open(CONFIG, encoding='utf-8') as f:
+            c = json.load(f)
+        if not isinstance(c, dict):
+            raise ValueError('not a JSON object')
+        return c
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        sys.exit(f'paseo-apa: cannot read settings {CONFIG}: {e}')
+
+
+def paseo_bin():
+    return config().get('paseo') or 'paseo'
+
+
+def remote_cwd():
+    """Working directory on each remote daemon (the agent runs there, not in APA's run dir): config `remote_cwd`."""
+    return config().get('remote_cwd') or {}
+
+
+# per-item workspaces on a remote machine, relative to its home (an ssh session starts there on every OS)
+WORKSPACES = '.apa/workspaces'
+SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
+GIT_TIMEOUT = 1800  # one remote git call; a first clone of a large repository takes a while
+SAFE_URL = re.compile(r'^[A-Za-z0-9@:/._~+-]+$')  # passed through the remote shell unquoted, so nothing it would read
+# names and refs that reach ssh/git as arguments or path parts: no leading '-' (an option), '.' or '/', no '..'
+SAFE_NAME = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$')
+SAFE_REF = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}$')
+SCP_URL = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9_][A-Za-z0-9._-]*:(?![-~/])')  # user@host:path
+# git errors that a later attempt can get past (network trouble, a lock held by another launch): exit 75, APA retries
+GIT_TRANSIENT = re.compile(r"could not resolve host|connection reset|failed to connect|send failure|recv failure|network is (down|unreachable)"
+                           r"|unable to create '[^']*\.lock'|timed out", re.I)
+APA_FLAGS = ('--apa-item', '--apa-repo', '--apa-checkout')
+
+
+class Unreachable(Exception):
+    pass
+
+
+class PrepFailed(Exception):
+    """The workspace could not be prepared for a reason that retrying will not fix (auth, a bad repository)."""
+
+
+def transient(rc, out, err):
+    return rc != 0 and (not out.strip() and not err.strip() or any(c in out or c in err for c in TRANSIENT))
+
+
+def paseo(args, host=None, timeout=QUERY_TIMEOUT):
+    """Run a paseo query; return (rc, stdout, stderr). Raises Unreachable on daemon trouble."""
+    argv = [paseo_bin()] + (['--host', host] if host is not None else []) + args
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Unreachable(f'paseo {args[0]} timed out after {timeout}s')
+    if transient(p.returncode, p.stdout, p.stderr):
+        raise Unreachable(last_line(p.stderr) or f'paseo {args[0]}: no output')
+    return p.returncode, p.stdout, p.stderr
+
+
+def last_line(s):
+    lines = [l for l in s.strip().splitlines() if l.strip()]
+    return lines[-1].strip() if lines else ''
+
+
+def error_summary(s):
+    """One-line error summary from stderr: extracts code/message from a trailing JSON error object so
+    multi-line Paseo JSON errors do not collapse to a bare '}'."""
+    raw = s.strip()
+    if raw.endswith('}'):
+        starts = [0] if raw.startswith('{') else []
+        starts += [i + 1 for i in range(len(raw) - 1) if raw[i] == '\n' and raw[i + 1] == '{']
+        for pos in reversed(starts):
+            try:
+                obj = json.loads(raw[pos:])
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            err = obj.get('error')
+            if isinstance(err, dict):
+                code = str(err.get('code') or '').strip()
+                msg = str(err.get('message') or '').strip()
+                text = f'{code}: {msg}' if code and msg else (msg or code)
+                if text:
+                    return ' '.join(text.split())
+            elif isinstance(err, str) and err.strip():
+                return ' '.join(err.split())
+            code = str(obj.get('code') or '').strip()
+            msg = str(obj.get('message') or '').strip()
+            text = f'{code}: {msg}' if code and msg else (msg or code)
+            if text:
+                return ' '.join(text.split())
+    return last_line(s)
+
+
+def is_active(agent):
+    return agent is not None and agent.get('status') not in ('idle', 'error', 'closed')
+
+
+def json_of(text):
+    """The first JSON value in text; Unreachable when there is none (an empty answer under load)."""
+    try:
+        return json.loads(text[min(i for i in (text.find('{'), text.find('[')) if i >= 0):])
+    except ValueError:
+        raise Unreachable('paseo answered with no JSON')
+
+
+def report_of(text):
+    """The agent's last message as APA expects it: a report object when it contains one, else the raw text."""
+    try:
+        v = json.loads(text[text.index('{'):text.rindex('}') + 1])
+        if isinstance(v, dict) and 'outcome' in v:
+            return json.dumps(v, ensure_ascii=False)
+    except ValueError:
+        pass
+    return text
+
+
+def usage(run_dir, run_id):
+    if os.path.exists(USAGE):
+        subprocess.run([USAGE, run_dir, run_id])  # never fails the run; prints only on stderr
+
+
+def host_of(args):
+    """The value of --host H or --host=H; None without the flag (this machine), '' when its value is missing."""
+    for i, a in enumerate(args):
+        if a == '--host':
+            return args[i + 1] if i + 1 < len(args) else ''
+        if a.startswith('--host='):
+            return a[len('--host='):]
+    return None
+
+
+def take_apa_flags(args):
+    """Split off this wrapper's --apa-x=value / --apa-x value flags; return (other args, {name: value})."""
+    rest, flags, i = [], {}, 0
+    while i < len(args):
+        a = args[i]
+        name = a.split('=', 1)[0]
+        if name in APA_FLAGS:
+            if '=' in a:
+                flags[name[6:]] = a.split('=', 1)[1]
+            elif i + 1 < len(args):
+                flags[name[6:]] = args[i + 1]
+                i += 1
+            i += 1
+            continue
+        rest.append(a)
+        i += 1
+    return rest, {k: v.strip() for k, v in flags.items() if v.strip()}
+
+
+def repo_slug(url):
+    """Lower-case <owner>/<repo> of a clone URL (https, http, ssh, scp form git@host:o/r), the same key for any spelling
+    of it; None when it is not one we can clone safely (file://, a local path, anything git or ssh would read as an option)."""
+    s = url.strip().rstrip('/')
+    if not SAFE_URL.match(s):
+        return None
+    if '://' in s:
+        u = urlparse(s)
+        if u.scheme not in ('https', 'http', 'ssh') or not u.hostname or u.netloc.startswith('-') or u.hostname.startswith('-'):
+            return None
+        path = u.path
+    elif SCP_URL.match(s):
+        path = s.split(':', 1)[1]
+    else:  # owner/repo shorthand, a local path, host:path without a user
+        return None
+    parts = [p for p in path.split('/') if p]
+    if not parts:
+        return None
+    parts = parts[-2:]
+    parts[-1] = parts[-1][:-4] if parts[-1].lower().endswith('.git') else parts[-1]
+    if not all(SAFE_NAME.match(p) for p in parts):
+        return None
+    return '/'.join(parts).lower()
+
+
+def ssh_alias(host):
+    alias = (host or '').split(':', 1)[0]
+    return alias if SAFE_NAME.match(alias) else None
+
+
+def run_git(alias, args, timeout=GIT_TIMEOUT):
+    """Run `git <args>` from the home directory, on alias over ssh or on this machine (alias None);
+    return (rc, stdout, stderr). Raises Unreachable on a timeout or when ssh cannot connect."""
+    argv = (SSH + [alias] if alias else []) + ['git'] + args
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=None if alias else os.path.expanduser('~'))
+    except subprocess.TimeoutExpired:
+        raise Unreachable(f'git {args[2] if args[0] == "-C" else args[0]} on {alias or "this machine"} timed out after {timeout}s'
+                          ' (a first clone may still be running there; the next launch waits for it)')
+    # ssh exits 255 when it cannot connect, but so does git for some errors (`worktree add -b` on an existing branch)
+    if alias and p.returncode == 255 and not any(l.startswith(('fatal:', 'error:', 'usage:')) for l in p.stderr.splitlines()):
+        raise Unreachable(f'ssh {alias}: {last_line(p.stderr) or "connection failed"}')
+    return p.returncode, p.stdout, p.stderr
+
+
+def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5):
+    """Make sure ~/.apa/workspaces has a fresh cache of url and a worktree for item on alias (None: this machine);
+    return its absolute path."""
+    git = git or (lambda args: run_git(alias, args))
+    where = alias or 'this machine'
+    slug = repo_slug(url)
+    if slug is None or not SAFE_NAME.match(item):
+        raise PrepFailed(f'cannot make a workspace for repo {url!r} and item {item!r}: register the project repository as a full clone URL')
+    base = f'{WORKSPACES}/repos/{slug}'
+    wt = f'{WORKSPACES}/worktrees/{slug}/{item}'
+
+    def toplevel(path):
+        """The absolute path git reports when path is itself the root of a repository or worktree, else None. The empty
+        --show-prefix line (the last line, so a login banner before it does no harm) says so without comparing path
+        spellings, which differ on case-insensitive file systems and under symlinks; a path inside another repository
+        (dotfiles kept in git at home) has a non-empty prefix."""
+        rc, out, _ = git(['-C', path, 'rev-parse', '--show-toplevel', '--show-prefix'])
+        if rc != 0 or not out.endswith('\n\n'):
+            return None
+        return out[:-2].rsplit('\n', 1)[-1].strip() or None
+
+    def default_branch():  # set at the end of a clone, so it also tells that a clone has finished
+        rc, out, _ = git(['-C', base, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
+        ref = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else None
+        if ref is not None and (not SAFE_REF.match(ref) or '..' in ref):
+            raise PrepFailed(f'the default branch {ref!r} of {url} on {where} is not a name this wrapper passes to git')
+        return ref
+
+    def fail(what, rc, err):
+        msg = f'{what} failed on {where}: {last_line(err) or "exit " + str(rc)}'
+        raise Unreachable(msg) if GIT_TRANSIENT.search(err) else PrepFailed(msg)
+
+    def clone():
+        """Clone url into base; True when this call cloned it, False when another launch on this machine is cloning it."""
+        rc, _, err = git(['clone', '--quiet', '--', url, base])
+        if rc != 0 and toplevel(base) is None:
+            fail(f'git clone {url}', rc, err)
+        return rc == 0
+
+    ref = default_branch()
+    if ref is None:
+        cloned = toplevel(base) is None and clone()
+        deadline = time.monotonic() + wait
+        while (ref := default_branch()) is None:
+            if toplevel(base) is None:  # the other launch's clone failed and was removed: clone it here instead
+                cloned = clone()
+                continue
+            # another launch is still cloning, or a clone left without origin/HEAD: ask the remote for it
+            rc, _, err = git(['-C', base, 'remote', 'set-head', 'origin', '--auto'])
+            if (ref := default_branch()) is not None:
+                break
+            if cloned or time.monotonic() > deadline:
+                fail(f'finding the default branch of {url} in ~/{base} (remove that directory if it is a broken clone)', rc, err)
+            time.sleep(poll)
+    else:
+        for n in range(3):  # another launch on this machine may be fetching too and hold a ref lock
+            rc, _, err = git(['-C', base, 'fetch', '--quiet', '--prune', 'origin'])
+            if rc == 0:
+                break
+            if n == 2:
+                fail(f'git fetch in ~/{base}', rc, err)
+            time.sleep(2 * (n + 1))
+    found = toplevel(wt)
+    if found:
+        return found  # a relaunch or a rerun of this item: keep whatever work is there
+    rel = posixpath.relpath(wt, base)  # git -C base resolves the new worktree's path from there
+    branch = f'apa/{item}'
+    git(['-C', base, 'worktree', 'prune'])
+    if git(['-C', base, 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'])[0] == 0:
+        # the branch outlived its worktree: check it out again, keeping its commits
+        rc, _, err = git(['-C', base, 'worktree', 'add', '--quiet', rel, branch])
+    else:
+        rc, _, err = git(['-C', base, 'worktree', 'add', '--quiet', '-b', branch, rel, ref])
+    found = toplevel(wt)  # also when the add failed: another launch of this item may have made it meanwhile
+    if rc != 0 and not found:
+        fail(f'git worktree add ~/{wt}', rc, err)
+    if not found:
+        raise PrepFailed(f'the worktree ~/{wt} on {where} is not usable after git worktree add')
+    return found
+
+
+def workdir(host, args, flags, git=None):
+    """The --cwd to add for a run on host (None: this machine), or None to add nothing (see the module doc for the order)."""
+    if '--cwd' in args or any(a.startswith('--cwd=') for a in args):
+        return None
+    if flags.get('checkout'):
+        return flags['checkout']
+    alias = ssh_alias(host)
+    if flags.get('repo') and flags.get('item') and (alias or host is None):
+        return prepare(alias, flags['repo'], flags['item'], git)
+    return remote_cwd().get(host)
+
+
+def launch(run_dir, run_id, args):
+    args, flags = take_apa_flags(args)
+    host = host_of(args)
+    try:
+        cwd = workdir(host, args, flags)
+    except PrepFailed as e:
+        print(f'paseo-apa: workspace: {e}', file=sys.stderr)
+        return 1
+    if cwd:
+        args = args + ['--cwd', cwd]
+    p = subprocess.run([paseo_bin()] + args, capture_output=True, text=True,
+                       env=dict(os.environ, PASEO_APPLY_SYSTEM_PROMPT='1'))  # read only by a profile-expanding wrapper; plain paseo ignores it
+    sys.stdout.write(p.stdout)
+    sys.stderr.write(p.stderr)
+    rc = p.returncode
+    if transient(rc, p.stdout, p.stderr) or rc == 0 and '{' not in p.stdout:
+        # The agent may well be running on the daemon: APA switches to `await`, which finds it by label.
+        print(f'paseo-apa: daemon unreachable during launch: {error_summary(p.stderr) or "no output"}', file=sys.stderr)
+        rc = UNREACHABLE
+    elif rc != 0:
+        # Mid-run steer or stream disruption can break `paseo run` while the agent keeps running on the daemon.
+        # Probe the agent before judging failure; if it is still active, hand off smoothly to `await_`.
+        a = find(run_id, host)
+        if a is not None and a.get('status') == 'error':
+            time.sleep(STEER_GRACE)
+            a = find(run_id, host) or a
+        if is_active(a):
+            print(f'paseo-apa: launch exited {rc} ({error_summary(p.stderr) or "no stderr"}) while agent {a["id"]} is still {a.get("status")}; switching to await', file=sys.stderr)
+            rc = await_(run_id, host)
+        elif a is not None and a.get('status') == 'closed':
+            print(f'paseo-apa: agent {a["id"]} closed during launch', file=sys.stderr)
+            rc = GONE
+        elif a is not None and a.get('status') == 'idle' and 'WAIT_FAILED' in p.stderr:
+            print(f'paseo-apa: wait broke as agent {a["id"]} became idle; collecting result', file=sys.stderr)
+            rc = await_(run_id, host)
+        elif p.stderr.strip().endswith('}'):
+            print(f'paseo-apa: launch failed: {error_summary(p.stderr)}', file=sys.stderr)
+    usage(run_dir, run_id)
+    return rc
+
+
+def find(run_id, host):
+    _, out, _ = paseo(['ls', '-g', '-a', '--label', f'apa_run={run_id}', '--json'], host)
+    agents = json_of(out)
+    # The run's agent: one that is running, else one not closed, else the newest. (`created` is a relative time such as
+    # "3 minutes ago" in paseo 0.21, only `createdAt` sorts.)
+    return max(agents, key=lambda a: (is_active(a), a.get('status') != 'closed', a.get('createdAt') or ''), default=None)
+
+
+def last_message(agent_id, host):
+    """The last user or assistant message of the agent ({} when there is none); `--filter text` also returns reasoning."""
+    rc, out, err = paseo(['logs', agent_id, '--filter', 'text', '--tail', '30', '--json'], host)
+    if rc != 0:
+        raise Unreachable(last_line(err) or 'paseo logs failed')
+    messages = [i for i in json_of(out).get('items') or [] if i.get('type') in ('assistant_message', 'user_message')]
+    return messages[-1] if messages else {}
+
+
+def await_(run_id, host):
+    a = find(run_id, host)
+    if a is None:
+        print(f'paseo-apa: no agent labelled apa_run={run_id}', file=sys.stderr)
+        return NOT_STARTED
+    if a.get('status') == 'error':  # may be the brief error of a steer turn race (see the loop below)
+        time.sleep(STEER_GRACE)
+        a = find(run_id, host) or a
+    if a.get('status') == 'closed':
+        print(f'paseo-apa: agent {a["id"]} is closed (its process is gone)', file=sys.stderr)
+        return GONE
+    rapid_failures, backoff = 0, 1.0
+    while is_active(a):
+        t0 = time.monotonic()
+        rc, _, err = paseo(['wait', a['id'], '-q'], host, timeout=None)
+        elapsed = time.monotonic() - t0
+        a2 = find(run_id, host)
+        if a2 is None:
+            print(f'paseo-apa: agent {a["id"]} disappeared while we waited', file=sys.stderr)
+            return GONE
+        a = a2
+        if a.get('status') == 'closed':
+            print(f'paseo-apa: agent {a["id"]} closed while we waited', file=sys.stderr)
+            return GONE
+        if a.get('status') == 'error' and rc != 0:
+            time.sleep(STEER_GRACE)
+            a = find(run_id, host) or a
+            if a.get('status') == 'closed':
+                print(f'paseo-apa: agent {a["id"]} closed while we waited', file=sys.stderr)
+                return GONE
+        if is_active(a):
+            if elapsed >= WAIT_HEALTHY_SECONDS:
+                rapid_failures, backoff = 0, 1.0
+            if rc != 0:
+                rapid_failures += 1
+                summary = error_summary(err) or f'exit {rc}'
+                if rapid_failures >= WAIT_MAX_RAPID_FAILURES:
+                    raise Unreachable(f'wait failed {rapid_failures} times while agent {a["id"]} is still {a.get("status")}: {summary}')
+                print(f'paseo-apa: wait interrupted ({summary}) while agent {a["id"]} is still {a.get("status")}; reconnecting', file=sys.stderr)
+            else:
+                # wait returned 0 while the agent is still active: a turn boundary of a steered/follow-up turn, or a
+                # permission request (paseo reports it as a result). Keep waiting, at the same pace, never as a failure.
+                rapid_failures = 0
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 10.0)
+    message = last_message(a['id'], host)
+    text = message.get('text', '')
+    result = report_of(text)
+    print(json.dumps({'agentId': a['id']}))
+    if message.get('type') == 'user_message':
+        print(f'paseo-apa: agent {a["id"]} stopped without answering its last input', file=sys.stderr)
+        return 1
+    if text:
+        print(result)
+    if a.get('status') == 'error' and result == text:
+        print(f'paseo-apa: agent {a["id"]} ended in error', file=sys.stderr)
+        return 1
+    return 0
+
+
+def cancel(run_id, host):
+    _, out, _ = paseo(['ls', '-g', '--label', f'apa_run={run_id}', '-q'], host)
+    rc = 0
+    for agent_id in out.split():
+        r = paseo(['stop', agent_id], host)[0]  # every agent is stopped, whatever the others returned
+        rc = rc or r
+    return rc
+
+
+def main(argv):
+    if argv == ['--selftest']:
+        return selftest()
+    cmd, rest = argv[0], argv[1:]
+    try:
+        if cmd == 'launch':
+            return launch(rest[0], rest[1], rest[2:])
+        if cmd == 'prepare':
+            args, flags = take_apa_flags(rest)
+            host = host_of(args)
+            alias = ssh_alias(host)
+            if not ((alias or host is None) and flags.get('repo') and flags.get('item')):
+                print('usage: paseo-apa prepare [--host H] --apa-repo URL --apa-item ID', file=sys.stderr)
+                return 2
+            try:
+                print(prepare(alias, flags['repo'], flags['item']))
+            except PrepFailed as e:
+                print(f'paseo-apa: workspace: {e}', file=sys.stderr)
+                return 1
+            return 0
+        host = host_of(rest)
+        run_id = rest[0]
+        rc = {'await': await_, 'cancel': cancel}[cmd](run_id, host)
+        usage(os.path.join(RUNS, run_id), run_id)  # what the agent used so far, also when it was cancelled
+        return rc
+    except Unreachable as e:
+        print(f'paseo-apa: daemon unreachable: {e}', file=sys.stderr)
+        return UNREACHABLE
+    except FileNotFoundError as e:  # a failure to fix, not to retry: exit 1
+        print(f'paseo-apa: cannot run {e.filename}: install it or set "paseo" in {CONFIG}', file=sys.stderr)
+        return 1
+
+
+def selftest():
+    global paseo
+    real = paseo
+    assert transient(1, '', '') and not transient(0, '', '')
+    assert transient(1, '', '{"error": {"code": "DAEMON_REQUEST_TIMEOUT"}}')
+    assert not transient(1, '', '{"error": {"code": "AGENT_NOT_FOUND"}}')
+    assert report_of('done: {"outcome":"done","summary":"s"}') == '{"outcome": "done", "summary": "s"}'
+    assert report_of('just text') == 'just text'
+    try:
+        json_of('')
+        raise AssertionError('empty answer must be unreachable')
+    except Unreachable:
+        pass
+
+    def fake(table):
+        def run(args, host=None, timeout=QUERY_TIMEOUT):
+            v = table[args[0]]
+            if isinstance(v, list):
+                v = v.pop(0) if len(v) > 1 else v[0]
+            if isinstance(v, Exception):
+                raise v
+            return v
+        return run
+    # one row as paseo 0.21 lists it: `created` is relative text, `createdAt` the timestamp
+    row = lambda id, status, at: {'id': id, 'status': status, 'created': '3 minutes ago', 'createdAt': at}
+    ls = lambda status: (0, json.dumps([row('a1', status, '2026-12-17T11:00:00Z')]), '')
+    item = lambda type, text: {'type': type, 'text': text}
+    logs = lambda text: (0, json.dumps({'items': [item('reasoning', 'r'), item('assistant_message', text), item('reasoning', 'r')]}), '')
+    # find(): the agent that is running wins over a newer idle one and a closed one; otherwise the newest not closed, else the newest
+    old_closed, new_idle, mid_run = row('c', 'closed', '2026-12-17T12:00:00Z'), row('i', 'idle', '2026-12-17T11:30:00Z'), row('r', 'running', '2026-12-17T11:00:00Z')
+    new_run = row('n', 'running', '2026-12-17T12:00:00Z')
+    for agents, want in (([mid_run, new_idle, old_closed], 'r'), ([old_closed, new_idle], 'i'), ([old_closed], 'c'),
+                         ([mid_run, new_run, new_idle], 'n'), ([row('x', 'closed', '2026-12-17T10:00:00Z'), old_closed], 'c')):
+        real_paseo, paseo = paseo, fake({'ls': (0, json.dumps(agents), '')})
+        got = find('run_x', None)['id']
+        paseo = real_paseo
+        assert got == want, (agents, got, want)
+    assert error_summary('{\n  "error": {\n    "code": "OUTPUT_SCHEMA_FAILED",\n    "message": "A foreground turn is already active"\n  }\n}\n') == 'OUTPUT_SCHEMA_FAILED: A foreground turn is already active'
+    assert error_summary('line1\nplain error\n') == 'plain error'
+    sleeps = []
+    sleep, time.sleep = time.sleep, sleeps.append
+    try:
+        cases = [
+            ({'ls': (0, '[]', '')}, NOT_STARTED),
+            ({'ls': ls('closed')}, GONE),
+            # APA restarted after the agent finished: the result comes from `paseo logs`, there is no local report to read.
+            ({'ls': ls('idle'), 'logs': logs('{"outcome":"done","summary":"s"}')}, 0),
+            ({'ls': [ls('running'), ls('idle')], 'wait': (0, '', ''), 'logs': logs('ok')}, 0),
+            ({'ls': ls('running'), 'wait': Unreachable('lost')}, UNREACHABLE),
+            ({'ls': ls('idle'), 'logs': (0, '', '')}, UNREACHABLE),
+            # The agent stopped without answering its last input: the result is not the user's message, a failure.
+            ({'ls': ls('idle'), 'logs': (0, json.dumps({'items': [item('assistant_message', 'old'), item('user_message', 'hello?')]}), '')}, 1),
+            # The last message is the reply even when reasoning follows it.
+            ({'ls': ls('idle'), 'logs': (0, json.dumps({'items': [item('user_message', 'q'), item('assistant_message', 'a'), item('reasoning', 'r')]}), '')}, 0),
+            # An error status at the start that recovers (steer race) is not a failure.
+            ({'ls': [ls('error'), ls('running'), ls('idle')], 'wait': (0, '', ''), 'logs': logs('ok')}, 0),
+            # The agent waits on a permission: wait returns 0 each time while it is still running; backs off, no failure.
+            ({'ls': [ls('running'), ls('running'), ls('running'), ls('idle')], 'wait': (0, '', ''), 'logs': logs('ok')}, 0),
+            ({'ls': Unreachable('timeout')}, UNREACHABLE),
+            # Steer interrupts wait (rc=1) while agent stays running -> smoothly reconnects until idle.
+            ({'ls': [ls('running'), ls('running'), ls('idle')],
+              'wait': [(1, '', '{"error":{"code":"WAIT_FAILED","message":"interrupted"}}'), (0, '', '')],
+              'logs': logs('{"outcome":"done","summary":"steered"}')}, 0),
+            # Steer starts a follow-up turn as wait returns 0 -> loops until idle.
+            ({'ls': [ls('running'), ls('running'), ls('idle')],
+              'wait': [(0, '', ''), (0, '', '')],
+              'logs': logs('{"outcome":"done","summary":"turn2"}')}, 0),
+            # Brief error status during steer race that recovers to running -> keeps waiting.
+            ({'ls': [ls('running'), ls('error'), ls('running'), ls('idle')],
+              'wait': [(1, '', '{"error":{"code":"WAIT_FAILED","message":"turn"}}'), (0, '', '')],
+              'logs': logs('{"outcome":"done","summary":"recovered"}')}, 0),
+            # Repeated rapid wait failures while still running -> exit 75 (UNREACHABLE), never false failure 1.
+            ({'ls': ls('running'),
+              'wait': (1, '', '{"error":{"code":"WAIT_FAILED","message":"flapping"}}')}, UNREACHABLE),
+        ]
+        for table, want in cases:
+            paseo = fake(table)
+            try:
+                got = await_('run_x', None)
+            except Unreachable:
+                got = UNREACHABLE
+            assert got == want, (table, got, want)
+        # a permission wait returns 0 at once: the pauses grow 1s, 2s, ... instead of a request every half second
+        sleeps.clear()
+        paseo = fake({'ls': [ls('running')] * 3 + [ls('idle')], 'wait': (0, '', ''), 'logs': logs('ok')})
+        assert await_('run_x', None) == 0 and sleeps == [1.0, 2.0], sleeps
+
+        # cancel() stops every agent of the run, also after the first stop failed, and reports that failure
+        stopped = []
+        def stop_all(args, host=None, timeout=QUERY_TIMEOUT):
+            if args[0] == 'ls':
+                return 0, 'a1\na2\na3\n', ''
+            stopped.append(args[1])
+            return (1 if args[1] == 'a1' else 0), '', ''
+        paseo = stop_all
+        assert cancel('run_x', None) == 1 and stopped == ['a1', 'a2', 'a3'], stopped
+
+        # launch() hands off to await_() when `paseo run` exits 1 while the agent is still running.
+        orig_run, orig_usage = subprocess.run, usage
+        try:
+            subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(
+                a[0], 1, '', '{\n  "error": {\n    "code": "OUTPUT_SCHEMA_FAILED",\n    "message": "A foreground turn is already active"\n  }\n}\n')
+            globals()['usage'] = lambda d, r: None
+            paseo = fake({'ls': [ls('running'), ls('running'), ls('idle')],
+                          'wait': (0, '', ''),
+                          'logs': logs('{"outcome":"done","summary":"handoff-ok"}')})
+            assert launch('/tmp', 'run_x', ['run', '--json', 'hi']) == 0
+        finally:
+            subprocess.run = orig_run
+            globals()['usage'] = orig_usage
+    finally:
+        time.sleep = sleep
+    paseo = real
+    selftest_workspace()
+    print('selftest ok')
+    return 0
+
+
+def selftest_workspace():
+    assert repo_slug('https://github.com/O/r.git') == 'o/r' and repo_slug('git@github.com:o/r.git') == 'o/r'
+    assert repo_slug('HTTPS://GitHub.com/Owner/Repo.GIT/') == repo_slug('git@github.com:owner/repo') == 'owner/repo'
+    assert repo_slug('ssh://git@host:22/g/sub/r') == 'sub/r' and repo_slug('http://h/o/r') == 'o/r'
+    assert repo_slug('o/r') is None and repo_slug('/srv/r') is None and repo_slug('https://h/o/r;rm -rf') is None
+    for bad in ('file:///srv/o/r', 'ext::sh', 'ssh://-oProxyCommand=x/o/r', 'ssh://-u@h/o/r', 'https://-h/o/r',
+                '-oProxyCommand=x@h:o/r', 'git@-h:o/r', 'git@h:-o/r', 'git@h:~/o/r', 'h:o/r', 'https://h/o/..',
+                'https://h/o/-r', 'https://h/o/.r', 'git@h:o/$(id)'):
+        assert repo_slug(bad) is None, bad
+    assert ssh_alias('far:6767') == 'far' and all(ssh_alias(h) is None for h in ('-oProxyCommand=x:1', '.', '..:1', ''))
+    assert take_apa_flags(['run', '--apa-item=itm_1', '--apa-repo', 'u', '--apa-checkout=', 'p']) == (['run', 'p'], {'item': 'itm_1', 'repo': 'u'})
+
+    def fake_git(state):
+        """A remote with state['dirs'] (repository roots, relative to home) and state['branches']; records each call in
+        state['calls']. state['top'] spells the toplevel git reports (case-insensitive FS, symlinked home)."""
+        def git(args):
+            line = ' '.join(args)
+            state['calls'].append(line)
+            if state.get('fail') and state['fail'] in line:
+                return 128, '', state.get('err', 'fatal: Authentication failed')
+            if args[:1] == ['clone']:
+                state['dirs'].add(args[-1])
+                return 0, '', ''
+            if args[0] == '-C' and args[2:] == ['rev-parse', '--show-toplevel', '--show-prefix']:
+                if args[1] in state['dirs']:
+                    return 0, state.get('top', '/home/u/') + args[1] + '\n\n', ''
+                return (0, '/home/u\n' + args[1] + '/\n', '') if state.get('home_repo') else (128, '', 'fatal: cannot change to')
+            if 'show-ref' in args:
+                return (0, '', '') if args[-1][len('refs/heads/'):] in state.get('branches', ()) else (1, '', '')
+            if 'worktree' in args and 'add' in args:
+                if state.get('add_race'):  # another launch of this item made it first
+                    state['dirs'].add(posixpath.normpath(posixpath.join(args[1], args[-2])))
+                    return 128, '', "fatal: '...' already exists"
+                state['dirs'].add(posixpath.normpath(posixpath.join(args[1], args[-2])))  # <path> <commit-ish> last
+                return 0, '', ''
+            if 'symbolic-ref' in args:
+                ok = args[1] in state['dirs'] and args[1] not in state.get('cloning', ())
+                return (0, state.get('head', 'origin/main') + '\n', '') if ok else (128, '', 'fatal: ref')
+            if 'set-head' in args and state.get('cloning'):
+                state['cloning'].discard(args[1])  # the other launch's clone finishes meanwhile
+                if state.get('vanish'):  # ... or fails, and git removes what it had cloned
+                    state['dirs'].discard(args[1])
+                return 1, '', 'error: Not a valid ref'
+            return 0, '', ''
+        return git
+
+    def raises(exc, *a, **kw):
+        try:
+            prepare('far', *a, **kw)
+        except exc:
+            return True
+        raise AssertionError(f'expected {exc.__name__}')
+
+    base, wt = '.apa/workspaces/repos/o/r', '.apa/workspaces/worktrees/o/r/itm_1'
+    fresh = {'dirs': set(), 'calls': []}
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(fresh)) == '/home/u/' + wt
+    assert f'clone --quiet -- git@h:o/r.git {base}' in fresh['calls'] and not any('fetch' in c for c in fresh['calls'])
+    assert f'-C {base} worktree add --quiet -b apa/itm_1 ../../../worktrees/o/r/itm_1 origin/main' in fresh['calls'], fresh['calls']
+    upper = {'dirs': set(), 'calls': []}  # another spelling of the same repository shares its cache
+    assert prepare('far', 'https://H/O/R.git', 'itm_1', fake_git(upper)) == '/home/u/' + wt
+    cached = {'dirs': {base}, 'calls': []}
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(cached)) == '/home/u/' + wt
+    assert any('fetch' in c for c in cached['calls']) and not any(c.startswith('clone') for c in cached['calls'])
+    again = {'dirs': {base, wt}, 'calls': []}
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(again)) == '/home/u/' + wt
+    assert not any('worktree add' in c for c in again['calls'])
+    # git reports the toplevel spelled otherwise (case-insensitive FS, symlinked home): still the root, kept as reported
+    odd = {'dirs': {base, wt}, 'calls': [], 'top': '/mnt/data/U/'}
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(odd)) == '/mnt/data/U/' + wt
+    # home is a dotfiles repository: a missing cache is not mistaken for it
+    dot = {'dirs': set(), 'calls': [], 'home_repo': True}
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(dot)) == '/home/u/' + wt
+    assert any(c.startswith('clone') for c in dot['calls'])
+    outlived = {'dirs': {base}, 'branches': {'apa/itm_1'}, 'calls': []}  # the branch outlived its worktree
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(outlived)) == '/home/u/' + wt
+    assert f'-C {base} worktree add --quiet ../../../worktrees/o/r/itm_1 apa/itm_1' in outlived['calls'], outlived['calls']
+    race = {'dirs': {base}, 'calls': [], 'add_race': True}
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(race)) == '/home/u/' + wt
+    raises(PrepFailed, 'git@h:o/r.git', 'itm_1', fake_git({'dirs': set(), 'calls': [], 'fail': 'clone'}))
+    raises(PrepFailed, 'git@h:o/r.git', 'itm_1', fake_git({'dirs': {base}, 'calls': [], 'fail': 'worktree add'}))
+
+    none = lambda args: (_ for _ in ()).throw(AssertionError('no git expected'))
+    for url, item in (('file:///srv/o/r', 'itm_1'), ('git@h:o/r', '-oX'), ('git@h:o/r', '..'), ('git@h:o/r', '.'),
+                      ('git@h:o/r', 'a/b'), ('git@h:o/r', 'i;id')):
+        raises(PrepFailed, url, item, none)
+    for head in ('--upload-pack=x', 'origin/../x', '-b'):
+        raises(PrepFailed, 'git@h:o/r.git', 'itm_1', fake_git({'dirs': {base}, 'calls': [], 'head': head}))
+
+    # network trouble and locks are retried by APA (exit 75), not failed
+    for err in ("fatal: unable to access 'https://h/o/r/': Could not resolve host: h",
+                "fatal: unable to access 'https://h/o/r/': Send failure: Broken pipe",
+                "error: cannot lock ref 'refs/remotes/origin/main': Unable to create '/x/main.lock': File exists."):
+        raises(Unreachable, 'git@h:o/r.git', 'itm_1', fake_git({'dirs': set(), 'calls': [], 'fail': 'clone', 'err': err}))
+    sleep, time.sleep = time.sleep, lambda s: None  # fetch backs off between its attempts
+    try:
+        raises(Unreachable, 'git@h:o/r.git', 'itm_1', fake_git({'dirs': {base}, 'calls': [], 'fail': 'fetch',
+                                                                 'err': 'ssh: connect to host h port 22: Operation timed out'}))
+    finally:
+        time.sleep = sleep
+
+    racing = {'dirs': {base}, 'cloning': {base}, 'calls': [], 'fail': 'clone'}  # another launch is cloning it
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(racing), poll=0) == '/home/u/' + wt
+    assert not any('fetch' in c for c in racing['calls'])
+    # the other launch's clone fails: clone it here at once rather than wait out the deadline
+    vanish = {'dirs': {base}, 'cloning': {base}, 'vanish': True, 'calls': []}
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(vanish), wait=3600, poll=0) == '/home/u/' + wt
+    assert sum(c.startswith('clone') for c in vanish['calls']) == 1, vanish['calls']
+    raises(PrepFailed, 'git@h:o/r.git', 'itm_1', fake_git({'dirs': {base}, 'cloning': {base}, 'vanish': True, 'calls': [], 'fail': 'clone'}),
+           wait=3600, poll=0)
+    raises(PrepFailed, 'git@h:o/r.git', 'itm_1', fake_git({'dirs': {base}, 'cloning': {base, 'never'}, 'calls': [], 'fail': 'set-head'}),
+           wait=0, poll=0)  # a broken cache fails once the wait is over
+
+    assert host_of(['run']) is None
+    assert host_of(['--host', 'far:1']) == 'far:1' and host_of(['--host=far:1', 'x']) == 'far:1'
+    assert host_of(['run', '--host']) == '' and host_of(['--host=']) == ''
+    for args in (['--host=far:1'], ['--host', 'far:1']):  # both spellings prepare the worktree on that machine, not here
+        assert workdir(host_of(args), args, {'checkout': '/srv/r'}, none) == '/srv/r'
+        assert ssh_alias(host_of(args)) == 'far'
+    assert workdir('', ['--host'], {'repo': 'git@h:o/r', 'item': 'i'}, none) is None  # no value: nothing is made locally
+
+    assert workdir(None, [], {}, none) is None
+    assert workdir('far:1', ['--cwd', '/x'], {'repo': 'git@h:o/r', 'item': 'i'}, none) is None
+    assert workdir(None, ['--cwd=/x'], {'repo': 'git@h:o/r', 'item': 'i'}, none) is None
+    assert workdir('far:1', [], {'checkout': '/srv/r', 'repo': 'git@h:o/r', 'item': 'i'}, none) == '/srv/r'
+    cfg = CONFIG
+    with tempfile.TemporaryDirectory() as d:  # remote_cwd comes from the config file; a host it does not list gets nothing
+        globals()['CONFIG'] = os.path.join(d, 'config.json')
+        assert workdir('far:1', [], {}, none) is None
+        with open(CONFIG, 'w') as f:
+            json.dump({'remote_cwd': {'far:1': '/srv/far'}}, f)
+        assert workdir('far:1', [], {}, none) == '/srv/far' and workdir('near:1', [], {}, none) is None
+        with open(CONFIG, 'w') as f:  # a settings file that cannot be parsed is an error, not "no settings"
+            f.write('{"remote_cwd": ')
+        try:
+            config()
+            raise AssertionError('broken settings must fail')
+        except SystemExit as e:
+            assert 'cannot read settings' in str(e)
+    globals()['CONFIG'] = cfg
+    for host in ('far:1', None):  # a remote daemon and this machine get the same worktree
+        assert workdir(host, [], {'repo': 'git@h:o/r', 'item': 'itm_1'}, fake_git({'dirs': set(), 'calls': []})).endswith(wt)
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
