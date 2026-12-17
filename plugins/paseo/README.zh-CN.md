@@ -12,7 +12,7 @@
 ## 安装
 
 ```sh
-sh plugins/paseo/install.sh            # 打印设好的链接，例如 /home/you/.local/bin/paseo-apa
+sh plugins/paseo/install.sh            # 打印设好的链接，即链接的绝对路径
 ```
 
 `deploy/launchd/update.sh` 每次发版用 `install.sh --if-linked` 切换已有的链接，没有链接的机器不动。也可以直接拷贝两个文件，放在同一目录（`paseo-apa` 在自己旁边找 `paseo-apa-usage`）。
@@ -26,7 +26,7 @@ APA 以最小环境（`PATH`、`HOME` 等）启动脚本。若该 `PATH` 里没�
 ```json
 {
   "paseo": "/usr/local/bin/paseo",
-  "remote_cwd": {"machine-a:6767": "/home/you/work"},
+  "remote_cwd": {"machine-a:6767": "/srv/work"},
   "usage_remotes": ["machine-a"],
   "hermes_home": "~/.hermes"
 }

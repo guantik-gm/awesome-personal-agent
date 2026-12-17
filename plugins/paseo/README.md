@@ -12,7 +12,7 @@ Two scripts that let APA run its executors as Paseo agents, on this machine or o
 ## Install
 
 ```sh
-sh plugins/paseo/install.sh            # prints the links it set, e.g. /home/you/.local/bin/paseo-apa
+sh plugins/paseo/install.sh            # prints the links it set, the absolute path of the link
 ```
 
 `deploy/launchd/update.sh` re-points existing links with each release (`install.sh --if-linked`); a host without them is left alone. Copy the two files instead if you prefer; keep them side by side (`paseo-apa` finds `paseo-apa-usage` next to itself).
@@ -26,7 +26,7 @@ APA starts the scripts with a minimal environment (`PATH`, `HOME`, …). If `pas
 ```json
 {
   "paseo": "/usr/local/bin/paseo",
-  "remote_cwd": {"machine-a:6767": "/home/you/work"},
+  "remote_cwd": {"machine-a:6767": "/srv/work"},
   "usage_remotes": ["machine-a"],
   "hermes_home": "~/.hermes"
 }
