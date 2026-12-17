@@ -21,9 +21,11 @@ remote_args ({item_id}, {repo}, {checkout}, {base_branch}) and are never passed 
      Windows OpenSSH all work), directly on this machine:
        ~/.apa/workspaces/repos/<owner>/<repo>                cache: cloned once, fetched before each launch
        ~/.apa/workspaces/worktrees/<owner>/<repo>/<item>     branch apa/<item> off the remote's default branch;
-                                                             reused as is when it already exists (relaunch, rerun);
                                                              a new branch continues from origin/apa/<item> when the remote
-                                                             already has it (pushed from another machine); else, with --apa-base
+                                                             already has it (pushed from another machine); a worktree that
+                                                             already exists (relaunch, rerun, or the item came back to this
+                                                             machine) or is made again from a local apa/<item> is fast-forwarded
+                                                             to it, and the launch fails when that cannot be done; else, with --apa-base
                                                              (the flow's integration branch, set for the units of a flow), it
                                                              starts from origin/<that branch> when that exists, else from the
                                                              default branch
@@ -265,7 +267,9 @@ def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5, base_branch=No
     """Make sure ~/.apa/workspaces has a fresh cache of url and a worktree for item on alias (None: this machine);
     return its absolute path. A new worktree starts from origin/<base_branch> (a unit of a flow starts from the flow's
     integration branch) when that branch exists on the remote, else from the remote's default branch; when the remote already
-    has the item's own branch apa/<item>, it continues from that instead of either."""
+    has the item's own branch apa/<item>, it continues from that instead of either. A worktree that already exists, or one
+    made again from a local apa/<item>, is fast-forwarded to origin/apa/<item> when the remote has it; when it cannot be,
+    PrepFailed."""
     git = git or (lambda args: run_git(alias, args))
     where = alias or 'this machine'
     slug = repo_slug(url)
@@ -325,12 +329,24 @@ def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5, base_branch=No
             if n == 2:
                 fail(f'git fetch in ~/{base}', rc, err)
             time.sleep(2 * (n + 1))
-    found = toplevel(wt)
-    if found:
-        return found  # a relaunch or a rerun of this item: keep whatever work is there
-    rel = posixpath.relpath(wt, base)  # git -C base resolves the new worktree's path from there
     branch = f'apa/{item}'
-    if git(['-C', base, 'show-ref', '--verify', '--quiet', f'refs/remotes/origin/{branch}'])[0] == 0:
+    pushed = git(['-C', base, 'show-ref', '--verify', '--quiet', f'refs/remotes/origin/{branch}'])[0] == 0
+
+    def catch_up(path):
+        """The remote's apa/<item> is the item's work: a copy left here by an earlier turn (the item moved to another machine
+        and back) is brought up to it, and a copy that cannot be fast-forwarded (diverged, or uncommitted changes in the way)
+        fails the launch rather than run on stale code."""
+        if pushed:
+            rc, _, err = git(['-C', path, 'merge', '--quiet', '--ff-only', f'origin/{branch}'])
+            if rc != 0:
+                raise PrepFailed(f'~/{path} on {where} cannot be fast-forwarded to origin/{branch}: {last_line(err) or "exit " + str(rc)}')
+
+    found = toplevel(wt)
+    if found:  # a relaunch or a rerun of this item: keep whatever work is there
+        catch_up(wt)
+        return found
+    rel = posixpath.relpath(wt, base)  # git -C base resolves the new worktree's path from there
+    if pushed:
         ref = f'origin/{branch}'  # the item's own branch was pushed (another machine, a lost cache): continue from it
     elif base_branch and SAFE_REF.match(base_branch) and '..' not in base_branch and \
             git(['-C', base, 'show-ref', '--verify', '--quiet', f'refs/remotes/origin/{base_branch}'])[0] == 0:
@@ -346,6 +362,7 @@ def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5, base_branch=No
         fail(f'git worktree add ~/{wt}', rc, err)
     if not found:
         raise PrepFailed(f'the worktree ~/{wt} on {where} is not usable after git worktree add')
+    catch_up(wt)  # a branch checked out again from the local copy may be behind the remote's
     return found
 
 
@@ -727,6 +744,16 @@ def selftest_workspace():
     outlived = {'dirs': {base}, 'branches': {'apa/itm_1'}, 'calls': []}  # the branch outlived its worktree
     assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(outlived)) == '/home/u/' + wt
     assert f'-C {base} worktree add --quiet ../../../worktrees/o/r/itm_1 apa/itm_1' in outlived['calls'], outlived['calls']
+    # the item came back to a machine that has an older copy: the remote's apa/<item> wins, and a copy that cannot follow fails the launch
+    ff = f'-C {wt} merge --quiet --ff-only origin/apa/itm_1'
+    stale = {'dirs': {base, wt}, 'calls': [], 'remote_branches': {'apa/itm_1'}}  # the worktree is still there
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(stale)) == '/home/u/' + wt
+    assert ff in stale['calls'] and not any('worktree add' in c for c in stale['calls']), stale['calls']
+    raises(PrepFailed, 'git@h:o/r.git', 'itm_1', fake_git({**stale, 'calls': [], 'fail': 'merge', 'err': 'fatal: Not possible to fast-forward, aborting.'}))
+    rebuilt = {'dirs': {base}, 'branches': {'apa/itm_1'}, 'calls': [], 'remote_branches': {'apa/itm_1'}}  # only the local branch is left
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(rebuilt)) == '/home/u/' + wt
+    assert f'-C {base} worktree add --quiet ../../../worktrees/o/r/itm_1 apa/itm_1' in rebuilt['calls'] and ff in rebuilt['calls'], rebuilt['calls']
+    raises(PrepFailed, 'git@h:o/r.git', 'itm_1', fake_git({**rebuilt, 'dirs': {base}, 'calls': [], 'fail': 'merge'}))
     race = {'dirs': {base}, 'calls': [], 'add_race': True}
     assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(race)) == '/home/u/' + wt
     raises(PrepFailed, 'git@h:o/r.git', 'itm_1', fake_git({'dirs': set(), 'calls': [], 'fail': 'clone'}))
