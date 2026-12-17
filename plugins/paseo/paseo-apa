@@ -22,9 +22,11 @@ remote_args ({item_id}, {repo}, {checkout}, {base_branch}) and are never passed 
        ~/.apa/workspaces/repos/<owner>/<repo>                cache: cloned once, fetched before each launch
        ~/.apa/workspaces/worktrees/<owner>/<repo>/<item>     branch apa/<item> off the remote's default branch;
                                                              reused as is when it already exists (relaunch, rerun);
-                                                             with --apa-base (the flow's integration branch, set for the
-                                                             units of a flow) a new branch starts from origin/<that branch>
-                                                             when it exists on the remote, else from the default branch
+                                                             a new branch continues from origin/apa/<item> when the remote
+                                                             already has it (pushed from another machine); else, with --apa-base
+                                                             (the flow's integration branch, set for the units of a flow), it
+                                                             starts from origin/<that branch> when that exists, else from the
+                                                             default branch
   4. otherwise REMOTE_CWD (runs without a project repository; on this machine the caller's directory is kept).
 
 Exit codes (the declaration's headless.exit_codes):
@@ -262,7 +264,8 @@ def run_git(alias, args, timeout=GIT_TIMEOUT):
 def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5, base_branch=None):
     """Make sure ~/.apa/workspaces has a fresh cache of url and a worktree for item on alias (None: this machine);
     return its absolute path. A new worktree starts from origin/<base_branch> (a unit of a flow starts from the flow's
-    integration branch) when that branch exists on the remote, else from the remote's default branch."""
+    integration branch) when that branch exists on the remote, else from the remote's default branch; when the remote already
+    has the item's own branch apa/<item>, it continues from that instead of either."""
     git = git or (lambda args: run_git(alias, args))
     where = alias or 'this machine'
     slug = repo_slug(url)
@@ -327,7 +330,9 @@ def prepare(alias, url, item, git=None, wait=GIT_TIMEOUT, poll=5, base_branch=No
         return found  # a relaunch or a rerun of this item: keep whatever work is there
     rel = posixpath.relpath(wt, base)  # git -C base resolves the new worktree's path from there
     branch = f'apa/{item}'
-    if base_branch and SAFE_REF.match(base_branch) and '..' not in base_branch and \
+    if git(['-C', base, 'show-ref', '--verify', '--quiet', f'refs/remotes/origin/{branch}'])[0] == 0:
+        ref = f'origin/{branch}'  # the item's own branch was pushed (another machine, a lost cache): continue from it
+    elif base_branch and SAFE_REF.match(base_branch) and '..' not in base_branch and \
             git(['-C', base, 'show-ref', '--verify', '--quiet', f'refs/remotes/origin/{base_branch}'])[0] == 0:
         ref = f'origin/{base_branch}'
     git(['-C', base, 'worktree', 'prune'])
@@ -703,6 +708,9 @@ def selftest_workspace():
     nobase = {'dirs': {base}, 'calls': []}  # the branch does not exist yet, or none is asked for: the default branch as before
     assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(nobase), base_branch='apa/itm_0-integration') == '/home/u/' + wt
     assert f'-C {base} worktree add --quiet -b apa/itm_1 ../../../worktrees/o/r/itm_1 origin/main' in nobase['calls'], nobase['calls']
+    pushed = {'dirs': {base}, 'calls': [], 'remote_branches': {'apa/itm_1', 'apa/itm_0-integration'}}  # the unit's own branch is on the remote
+    assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(pushed), base_branch='apa/itm_0-integration') == '/home/u/' + wt
+    assert f'-C {base} worktree add --quiet -b apa/itm_1 ../../../worktrees/o/r/itm_1 origin/apa/itm_1' in pushed['calls'], pushed['calls']
     cached = {'dirs': {base}, 'calls': []}
     assert prepare('far', 'git@h:o/r.git', 'itm_1', fake_git(cached)) == '/home/u/' + wt
     assert any('fetch' in c for c in cached['calls']) and not any(c.startswith('clone') for c in cached['calls'])
