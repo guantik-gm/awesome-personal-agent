@@ -14,6 +14,7 @@ import (
 	"github.com/xiaohei-info/awesome-personal-agent/kernel/domain"
 	"github.com/xiaohei-info/awesome-personal-agent/kernel/eventlog"
 	"github.com/xiaohei-info/awesome-personal-agent/kernel/items"
+	"github.com/xiaohei-info/awesome-personal-agent/kernel/sources/runner"
 	"github.com/xiaohei-info/awesome-personal-agent/kernel/store"
 )
 
@@ -645,6 +646,68 @@ func TestIntegrationMergeIntoDefaultBranchIsMergeOwn(t *testing.T) {
 	}
 	if _, ok := permitOf(ps, domain.ClassMergeExternal); ok {
 		t.Fatalf("merge_own was tightened to merge_external: %+v", ps)
+	}
+}
+
+// The integration branch carries every unit's change, so the negative facts of §7.2 hold over the whole tree: a unit
+// with an external correlation key, or one holding a pull-request event the owner did not open, keeps the final merge
+// merge_external even though the units' own push_branch grants are what the merge reading rests on.
+func TestIntegrationMergeWithForeignUnitStaysMergeExternal(t *testing.T) {
+	cases := map[string]func(e *env, unit string){
+		"external key": func(e *env, unit string) {
+			e.update(func(tx *store.Tx) error {
+				_, _, err := items.RelateKey(tx, unit, items.Correlation{Key: "o/r#9"}, e.now)
+				return err
+			})
+		},
+		"foreign pull request event": func(e *env, unit string) {
+			src := domain.Source{ID: "src_code"}
+			e.update(func(tx *store.Tx) error {
+				if err := runner.AppendInternal(tx, src, domain.SourceEvent{ID: "pr-9-opened", Type: "pr.opened", Subject: "alice's PR", OccurredAt: e.now,
+					Sender: "alice", SenderVerified: true, CorrelationKeys: []string{"o/r#9"}}); err != nil {
+					return err
+				}
+				evs, err := runner.Events(tx, src.ID)
+				if err != nil || len(evs) != 1 {
+					t.Fatalf("source event: %v %d", err, len(evs))
+				}
+				return runner.SetDisposition(tx, evs[0].ID, domain.DispositionProposed, unit, "")
+			})
+		},
+	}
+	for name, mark := range cases {
+		t.Run(name, func(t *testing.T) {
+			e, proj := deliveryEnv(t)
+			e.f.o.OwnerOf = func(_ *store.Tx, ev domain.SourceEvent) bool { return ev.SenderVerified && ev.Sender == "me" }
+			e.must(ownerID, "project.automation", map[string]any{"id": proj, "autonomy": map[string]string{"deploy": "owner"},
+				"role_executor": map[string]string{"implementer": "impl", "reviewer": "rev", "planner": "planner", "acceptor": "planner", "verifier": "rev"}})
+			y := e.projectItem(proj, "orders v2")
+			e.startPlaybook(y, "plan-units")
+			e.play(y, "plan", Result{Conclusion: ResAdvance, Units: []Unit{{ID: "u1", Title: "take over alice's change"}, {ID: "u2", Title: "clean unit"}}})
+			var u1, u2 string
+			for _, u := range e.spec(y).State.Units {
+				if u.ID == "u1" {
+					u1 = u.Item
+				} else {
+					u2 = u.Item
+				}
+			}
+			mark(e, u1)
+			for _, u := range []string{u1, u2} {
+				e.play(u, "implement", Result{Conclusion: ResAdvance, Change: smallChange})
+				e.play(u, "verify", Result{Conclusion: ResAdvance, Verification: "ok"})
+				e.play(u, "review", Result{Conclusion: ResAdvance})
+				e.play(u, "integrate", Result{Conclusion: ResAdvance})
+			}
+			e.play(y, "accept", Result{Conclusion: ResAdvance, Verification: "integration ok"})
+			ps := e.permits(y)
+			if _, ok := permitOf(ps, domain.ClassMergeOwn); ok {
+				t.Fatalf("merge_own was not tightened: %+v", ps)
+			}
+			if _, ok := permitOf(ps, domain.ClassMergeExternal); !ok {
+				t.Fatalf("no merge_external permit: %+v", ps)
+			}
+		})
 	}
 }
 
