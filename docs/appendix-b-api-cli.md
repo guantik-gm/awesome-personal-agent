@@ -671,6 +671,14 @@ Envelopes of existing types are unchanged, with one exception: in the payload of
 
 ## B.6 Changes in v0.2.0 to existing contracts
 
+Whole unit briefs on unit items (2026-12-17, main document §6.3, §7.3, Appendix C.6a):
+
+- **Ledger structure**: unchanged; no migration, no new event type. `spec.flow.state` adds the optional `plan_turn` (the turn whose result planned the units); `state.planned[]` and `state.units[]` no longer carry `brief` (a `brief` key left in a stored state is ignored when read and dropped on the flow's next write).
+- **Contract change**: `GET /flows/{id}` `units[]` no longer has `brief`; a unit's description is its unit item's body.
+- **Behavior changes**: a unit item's body is the unit's whole brief from the planning turn's result, no longer a share of a 5 KB budget cut with "(the whole plan: apa item show <turn>)". A flow planned before the upgrade has no `plan_turn`: units it starts after the upgrade start with an empty body (the brief is still whole in the planning turn's result; the one-time check below lists them).
+- **Existing data**: unit items created before carry the cut brief. The one-time check `tools/unitbriefs/unitbriefs.sql` (run with `sqlite3 -readonly -json`, not part of the product) lists every unit item whose body is not the whole brief of its planning turn, with that turn and the whole brief; it writes nothing. The same file gives the `apa item update` loop that restores the bodies, to be run only after the owner has reviewed the list.
+- **Rollback**: an older binary reads a unit without `brief` as one with an empty brief; only units it starts itself are affected. No snapshot is needed.
+
 Originating-session routing across all wakeable notification categories (2026-12-16, Issue #715, main document §6.9, §7.4, §13.6, §16.5):
 
 - **Ledger structure**: unchanged; no migration (reuses `delivery_delivery.origin_session` added in ledger v22).

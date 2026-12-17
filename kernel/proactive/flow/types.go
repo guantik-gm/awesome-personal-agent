@@ -171,8 +171,9 @@ type State struct {
 	// Playbook flows: the latest change a turn reported (gate small_change, the release train), the change the source
 	// reports for the subject's current version (its metrics; gate small_change), the latest review count
 	// of open blockers (gate findings_clear), the source fact types attached in this generation (gate fact_seen), the
-	// gates that failed for the current work (carried into the next brief), the units a planning turn reported and the
-	// units of the expand or subflow step in progress.
+	// gates that failed for the current work (carried into the next brief), the units a planning turn reported (ids,
+	// titles and dependencies; the briefs stay in the result of the planning turn PlanTurn, the unit items get them
+	// whole) and the units of the expand or subflow step in progress.
 	Change *Change      `json:"change,omitempty"`
 	Source *Change      `json:"source_change,omitempty"`
 	Review *ReviewState `json:"review,omitempty"`
@@ -183,6 +184,7 @@ type State struct {
 	Gates     []string    `json:"gates,omitempty"`
 	Planned   []Unit      `json:"planned,omitempty"`
 	PlannedBy string      `json:"planned_by,omitempty"`
+	PlanTurn  string      `json:"plan_turn,omitempty"`
 	Units     []UnitState `json:"units,omitempty"`
 }
 
@@ -218,7 +220,6 @@ const (
 type UnitState struct {
 	ID    string   `json:"id"`
 	Title string   `json:"title"`
-	Brief string   `json:"brief,omitempty"`
 	Deps  []string `json:"deps,omitempty"`
 	Item  string   `json:"item,omitempty"`
 	State string   `json:"state"`
