@@ -1,0 +1,167 @@
+{
+  "harness": "paseo",
+  "name": {
+    "zh": "Paseo 执行者",
+    "en": "Paseo executors"
+  },
+  "executor_args": {
+    "provider": [
+      "--provider",
+      "{provider}"
+    ],
+    "host": [
+      "--host",
+      "{host}"
+    ]
+  },
+  "overrides": {
+    "model": {
+      "label": {
+        "zh": "模型",
+        "en": "Model"
+      },
+      "args": [
+        "--model",
+        "{model}"
+      ],
+      "role": "model",
+      "choices": [
+        "provider/model-a",
+        "provider/model-b"
+      ]
+    },
+    "thinking": {
+      "label": {
+        "zh": "思考档",
+        "en": "Thinking"
+      },
+      "args": [
+        "--thinking",
+        "{thinking}"
+      ],
+      "role": "thinking",
+      "choices": [
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    }
+  },
+  "headless": {
+    "command": [
+      "/home/user/.local/bin/paseo-apa",
+      "launch",
+      "{run_dir}",
+      "{run_id}",
+      "run",
+      "--json",
+      "--title",
+      "APA {run_id}",
+      "--label",
+      "apa_run={run_id}",
+      "{prompt}"
+    ],
+    "final_text": "$.summary",
+    "session": {
+      "extract": "$.agentId"
+    },
+    "access": {
+      "edit": []
+    },
+    "remote_args": [
+      "--output-schema",
+      "{report_schema}",
+      "--apa-item={item_id}",
+      "--apa-repo={repo}",
+      "--apa-checkout={checkout}"
+    ],
+    "cancel": {
+      "command": [
+        "/home/user/.local/bin/paseo-apa",
+        "cancel",
+        "{run_id}"
+      ],
+      "executor_args": [
+        "host"
+      ]
+    },
+    "await": {
+      "command": [
+        "/home/user/.local/bin/paseo-apa",
+        "await",
+        "{run_id}"
+      ],
+      "executor_args": [
+        "host"
+      ]
+    },
+    "usage": {
+      "file": "usage.json",
+      "input": "$.input",
+      "output": "$.output",
+      "cache_read": "$.cache_read",
+      "cache_write": "$.cache_write",
+      "model": "$.model",
+      "input_excludes_cache": true
+    },
+    "exit_codes": {
+      "unreachable": [
+        75
+      ],
+      "gone": [
+        4
+      ],
+      "not_started": [
+        3
+      ]
+    },
+    "steer": {
+      "command": [
+        "/bin/sh",
+        "-c",
+        "r=\"$1\"; t=\"$2\"; shift 2; id=$(paseo \"$@\" ls -g --label apa_run=\"$r\" -q | head -n 1); if [ -z \"$id\" ]; then echo \"no agent labelled apa_run=$r\" >&2; exit 3; fi; exec paseo \"$@\" send \"$id\" --behavior steer --no-wait --prompt \"$t\"",
+        "apa-steer",
+        "{run_id}",
+        "{text}"
+      ],
+      "executor_args": [
+        "host"
+      ]
+    },
+    "inspect": {
+      "command": [
+        "/bin/sh",
+        "-c",
+        "r=\"$1\"; shift; id=$(paseo \"$@\" ls -g --label apa_run=\"$r\" -q | head -n 1); if [ -z \"$id\" ]; then echo \"no agent labelled apa_run=$r\" >&2; exit 3; fi; exec paseo \"$@\" inspect \"$id\" --json",
+        "apa-inspect",
+        "{run_id}"
+      ],
+      "executor_args": [
+        "host"
+      ],
+      "model": "$.Model",
+      "thinking": "$.Thinking"
+    }
+  },
+  "executors": [
+    {
+      "id": "paseo.agent-a",
+      "kind": "external-cli",
+      "label": "agent-a",
+      "handle": {
+        "provider": "provider-a"
+      }
+    },
+    {
+      "id": "paseo.agent-a.machine-a",
+      "kind": "remote-agent",
+      "host": "machine-a",
+      "label": "agent-a @ machine-a",
+      "handle": {
+        "provider": "provider-a",
+        "host": "machine-a:6767"
+      }
+    }
+  ]
+}

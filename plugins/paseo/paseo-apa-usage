@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""paseo-apa-usage <run_dir> <run_id> — write <run_dir>/usage.json for APA (appendix A.2, headless.usage).
+
+Totals of every Paseo agent (this machine, else the first of the ssh aliases in config `usage_remotes` that has one) labelled
+apa_run=<run_id>. `paseo inspect` LastUsage is not used: it omits cache writes, is empty for Hermes providers and is not
+kept across daemon restarts.
+Settings: the JSON file $PASEO_APA_CONFIG (default ~/.config/paseo-apa/config.json), same file as paseo-apa:
+  {"usage_remotes": ["<ssh alias>", ...], "hermes_home": "<Hermes home, default ~/.hermes>"}
+Prints nothing on stdout (APA parses the run's stdout). No file written = APA records "not reported".
+"""
+# shortcut: reads Paseo, pi and Hermes on-disk formats; switch to a Paseo command once one reports
+# whole-session usage. Other providers (claude, codex) stay unreported.
+import glob, json, os, sqlite3, subprocess, sys, time
+
+PASEO = os.path.expanduser('~/.paseo')
+CONFIG = os.path.expanduser(os.environ.get('PASEO_APA_CONFIG') or '~/.config/paseo-apa/config.json')
+KEYS = ('input', 'output', 'cache_read', 'cache_write')  # input excludes both cache numbers
+
+
+def config():
+    try:
+        with open(CONFIG, encoding='utf-8') as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def pi_usage(path):
+    """Same sum as pi's getSessionStats: usage/compaction entries, tool results and replies."""
+    total = [0, 0, 0, 0]
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue  # half-written last line of an interrupted run
+            kind, u = e.get('type'), None
+            if kind in ('usage', 'compaction', 'branch_summary'):
+                u = e.get('usage')
+            elif kind == 'message' and e['message'].get('role') in ('assistant', 'toolResult'):
+                u = e['message'].get('usage')
+            if u:
+                for i, k in enumerate(('input', 'output', 'cacheRead', 'cacheWrite')):
+                    total[i] += u.get(k) or 0
+    return total
+
+
+def hermes_usage(db, session):
+    """The session plus its descendants (compression splits, sub-agents)."""
+    sql = ('WITH RECURSIVE t(id) AS (SELECT ? UNION SELECT s.id FROM sessions s JOIN t ON s.parent_session_id = t.id) '
+           'SELECT count(*), sum(input_tokens), sum(output_tokens), sum(cache_read_tokens), sum(cache_write_tokens) '
+           'FROM sessions WHERE id IN (SELECT id FROM t)')
+    last = None
+    for _ in range(6):  # Hermes writes token counts from a background thread: wait until they settle
+        con = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=5)
+        try:
+            row = con.execute(sql, (session,)).fetchone()
+        finally:
+            con.close()
+        now = [n or 0 for n in row[1:]] if row[0] else None
+        if now and any(now) and now == last:
+            break
+        last = now
+        time.sleep(1)
+    return last
+
+
+def collect(run_id, paseo=PASEO, hermes=None):
+    hermes = hermes or os.path.expanduser(config().get('hermes_home') or '~/.hermes')
+    agents = []
+    for path in glob.glob(f'{paseo}/agents/*/*.json'):
+        try:
+            with open(path, encoding='utf-8') as f:
+                a = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if (a.get('labels') or {}).get('apa_run') == run_id:
+            agents.append(a)
+    total, model = [0, 0, 0, 0], ''
+    for a in sorted(agents, key=lambda a: a.get('createdAt', '')):
+        provider, p = a.get('provider', ''), a.get('persistence') or {}
+        if provider == 'pi':
+            u = pi_usage(p['nativeHandle'])
+        elif provider.startswith('hermes-') and provider[7:].isalnum():
+            u = hermes_usage(f'{hermes}/profiles/{provider[7:]}/state.db', p['sessionId'])
+        else:
+            u = None
+        if u is None:
+            return None  # a partial sum would look like the real one
+        total = [x + y for x, y in zip(total, u)]
+        model = (a.get('runtimeInfo') or {}).get('model') or (a.get('config') or {}).get('model') or model
+    if not any(total):
+        return None
+    return dict(zip(KEYS, total), **({'model': model} if model else {}))
+
+
+def remote(run_id, run=subprocess.run, hosts=None):
+    """Run this script on each remote host; only token counts and the model name come back."""
+    if not run_id.replace('_', '').isalnum():
+        return None  # it goes into a remote shell command
+    with open(__file__, 'rb') as f:
+        source = f.read()
+    for host in hosts if hosts is not None else config().get('usage_remotes') or []:
+        try:
+            p = run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host, f'python3 -I - --collect {run_id}'],
+                    input=source, capture_output=True, timeout=15)
+            usage = json.loads(p.stdout) if p.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            print(f'paseo-apa-usage: {host}: {type(e).__name__}', file=sys.stderr)
+            continue
+        if p.returncode:
+            print(f'paseo-apa-usage: {host}: exit {p.returncode}', file=sys.stderr)
+        if usage:
+            return usage
+    return None
+
+
+def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(f'{d}/agents/x'); os.makedirs(f'{d}/profiles/reviewer')
+        u = {'input': 1, 'output': 2, 'cacheRead': 3, 'cacheWrite': 4}
+        with open(f'{d}/s.jsonl', 'w') as f:
+            for e in ({'type': 'message', 'message': {'role': 'user'}},
+                      {'type': 'message', 'message': {'role': 'assistant', 'usage': u}},
+                      {'type': 'compaction', 'usage': u}):
+                f.write(json.dumps(e) + '\n')
+            f.write('{"type":')
+        con = sqlite3.connect(f'{d}/profiles/reviewer/state.db')
+        con.execute('CREATE TABLE sessions(id, parent_session_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)')
+        con.executemany('INSERT INTO sessions VALUES (?,?,?,?,?,?)', [('s', None, 10, 20, 30, 40), ('c', 's', 1, 1, 1, 1), ('o', None, 9, 9, 9, 9)])
+        con.commit(); con.close()
+        def agent(name, run, provider, per):
+            with open(f'{d}/agents/x/{name}.json', 'w') as f:
+                json.dump({'labels': {'apa_run': run}, 'provider': provider, 'persistence': per, 'runtimeInfo': {'model': 'm-' + name}}, f)
+        agent('a', 'r1', 'pi', {'nativeHandle': f'{d}/s.jsonl'})
+        agent('b', 'r2', 'hermes-reviewer', {'sessionId': 's'})
+        agent('c', 'r3', 'codex', {})
+        assert collect('r1', d, d) == {'input': 2, 'output': 4, 'cache_read': 6, 'cache_write': 8, 'model': 'm-a'}
+        assert collect('r2', d, d) == {'input': 11, 'output': 21, 'cache_read': 31, 'cache_write': 41, 'model': 'm-b'}
+        assert collect('r3', d, d) is None and collect('none', d, d) is None
+    seen = []
+    def fake(argv, **kw):
+        seen.append(argv[-2])
+        return subprocess.CompletedProcess(argv, 0, b'{"input": 1}' if argv[-2] == 'far2' else b'null')
+    assert remote('run_1', fake, ['far1', 'far2']) == {'input': 1} and seen == ['far1', 'far2']
+    assert remote('x; id', fake, ['far1']) is None and len(seen) == 2
+    assert remote('run_1', fake, []) is None and len(seen) == 2
+    print('selftest ok')
+
+
+def main(argv):
+    if argv == ['--selftest']:
+        return selftest()
+    if argv[:1] == ['--collect']:
+        return print(json.dumps(collect(argv[1])))
+    run_dir, run_id = argv
+    try:
+        usage = collect(run_id) or remote(run_id)
+        if usage is None:
+            return  # silent: APA shows the last stderr line as the run's failure reason
+        tmp = os.path.join(run_dir, '.usage.json.tmp')
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(usage, f)
+        os.replace(tmp, os.path.join(run_dir, 'usage.json'))
+    except Exception as e:  # accounting must never fail the run
+        print(f'paseo-apa-usage: {type(e).__name__}: {e}', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
